@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+slicer = { path = "../slicer" }
