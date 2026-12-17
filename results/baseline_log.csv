@@ -1,1 +1,3 @@
 run,commit,repo,tier,precision,recall,f1,calls,imports,dropped,notes
+1,b628704,requests,ast-only,34.9,17.9,23.6,224,139,2427,Baseline Run 1 before format check & inherits
+1-official,b628704,requests,ast-only,45.5,17.9,25.6,224,139,2427,Official report.json baseline (IMPORTS_FROM=1.000 P)

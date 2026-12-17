@@ -1,0 +1,3249 @@
+{
+ "edges": {
+  "by_language": {
+   "python": {
+    "f1": 0.559679037111334,
+    "fn": 253,
+    "fp": 186,
+    "precision": 0.6,
+    "recall": 0.5244360902255639,
+    "tp": 279
+   }
+  },
+  "by_relation": {
+   "CALLS": {
+    "f1": 0.18480492813141686,
+    "fn": 213,
+    "fp": 184,
+    "precision": 0.1965065502183406,
+    "recall": 0.1744186046511628,
+    "tp": 45
+   },
+   "HERITAGE": {
+    "f1": 0.9850746268656716,
+    "fn": 0,
+    "fp": 1,
+    "precision": 0.9705882352941176,
+    "recall": 1.0,
+    "tp": 33
+   },
+   "IMPORTS": {
+    "f1": 0.889655172413793,
+    "fn": 32,
+    "fp": 0,
+    "precision": 1.0,
+    "recall": 0.8012422360248447,
+    "tp": 129
+   },
+   "IMPORTS_FROM": {
+    "f1": 0.9411764705882354,
+    "fn": 8,
+    "fp": 1,
+    "precision": 0.9863013698630136,
+    "recall": 0.9,
+    "tp": 72
+   }
+  },
+  "callback_property": {
+   "edges": 0,
+   "in_key": 0
+  },
+  "false_negatives": [
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidSchema"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::BaseAdapter.__init__"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.init_poolmanager"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.__setstate__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.init_poolmanager"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_connection_pool_key_attributes",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::_urllib3_request_context"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_response",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_response",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_response",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_response",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.build_response",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_encoding_from_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.proxy_manager_for"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidProxyURL"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::prepend_scheme_if_needed"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.build_connection_pool_key_attributes"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.proxy_manager_for"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidProxyURL"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::prepend_scheme_if_needed"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.proxy_headers",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.proxy_headers",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.proxy_manager_for",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.proxy_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.proxy_manager_for",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.request_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.request_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.request_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::urldefragauth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.add_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.build_response"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.cert_verify"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.get_connection_with_tls_context"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.request_url"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ConnectTimeout"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidHeader"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ProxyError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ReadTimeout"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::RetryError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/adapters.py::HTTPAdapter.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::SSLError"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/api.py::request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPBasicAuth.__init__"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPDigestAuth.__init__"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPBasicAuth.__call__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.__call__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPDigestAuth.build_digest_header"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.__call__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPDigestAuth.init_per_thread_state"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.__call__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestHooksMixin.register_hook"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.build_digest_header",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPDigestAuth.KD"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter.send"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPDigestAuth.build_digest_header"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.copy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_cookies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.close"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPDigestAuth.handle_401",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::parse_dict_header"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/auth.py::HTTPProxyAuth.__call__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.get_full_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.get_origin_req_host",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::MockRequest.get_host"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.host",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::MockRequest.get_host"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.origin_req_host",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::MockRequest.get_origin_req_host"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::MockRequest.unverifiable",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::MockRequest.is_unverifiable"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.__delitem__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::remove_cookie_by_name"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.__getitem__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar._find_no_duplicates"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.__setitem__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.set"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/cookies.py::RequestsCookieJar._find_no_duplicates",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::CookieConflictError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/cookies.py::RequestsCookieJar.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.get_policy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.update"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.get",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar._find_no_duplicates"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.items",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.iteritems"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.keys",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.iterkeys"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.set",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.set_cookie"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.set",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::create_cookie"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.set",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::morsel_to_cookie"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.set",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::remove_cookie_by_name"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.update",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.set_cookie"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::RequestsCookieJar.values",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.itervalues"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::cookiejar_from_dict",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar.set_cookie"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/cookies.py::get_cookie_header",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::MockRequest.get_new_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/exceptions.py::JSONDecodeError.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::RequestException.__init__"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::default_hooks"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::_copy_cookie_jar"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict.copy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_body"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_cookies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_hooks"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_method"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_url"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.prepare_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPBasicAuth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_content_length"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::has_read"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidJSONError"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_content_length"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestEncodingMixin._encode_files"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestEncodingMixin._encode_params"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_body",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::super_len"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_content_length",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::super_len"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_cookies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_cookies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_cookie_header"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_headers",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.prepare_headers",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_headers",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::check_header_validity"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_hooks",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestHooksMixin.register_hook"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_method",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::unicode_is_ascii"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::MissingSchema"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest._get_idna_encoded_host"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestEncodingMixin._encode_params"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::PreparedRequest.prepare_url",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::requote_uri"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Request.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::default_hooks"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Request.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::RequestHooksMixin.register_hook"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Request.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Request.prepare",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_files",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::SupportsRead.read"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_files",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::has_read"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_files",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::guess_filename"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_files",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_params",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::has_read"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::RequestEncodingMixin._encode_params",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.__exit__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.close"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.__iter__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.iter_content"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.content",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.iter_content"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.generate",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ChunkedEncodingError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.generate",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ContentDecodingError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.generate",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::SSLError"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.iter_content",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::StreamConsumedError"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.iter_content",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.generate"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.iter_content",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::iter_slices"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.iter_content",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::stream_decode_response_unicode"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.iter_lines",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.iter_content"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.json",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::JSONDecodeError"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.json",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::guess_json_utf"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.links",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::parse_header_links"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/models.py::Response.ok",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.raise_for_status"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/models.py::Response.raise_for_status",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::HTTPError"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.__exit__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.close"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::Session.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::default_hooks"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.mount"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.__init__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::default_headers"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.close",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::BaseAdapter.close"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.delete",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.get",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::Session.get_adapter",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidSchema"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.head",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.merge_environment_settings",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_setting"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.merge_environment_settings",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_environ_proxies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.options",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.patch",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.post",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::merge_cookies"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_hooks"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_setting"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.prepare_request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_netrc_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.put",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::Session.request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.merge_environment_settings"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.prepare_request"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.request",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.send"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::BaseAdapter.send"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::dispatch_hook"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::Session.get_adapter"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::Session.send",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::resolve_proxies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.get_redirect_target",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.should_strip_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_auth",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_netrc_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_proxies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_proxies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_proxies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.rebuild_proxies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::resolve_proxies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::merge_cookies"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::TooManyRedirects"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.copy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest.prepare_cookies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response.close"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.get_redirect_target"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.rebuild_auth"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.rebuild_method"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.rebuild_proxies"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::SessionRedirectMixin.send"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::requote_uri"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::SessionRedirectMixin.resolve_redirects",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::rewind_body"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/sessions.py::merge_setting",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/status_codes.py::_init",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/status_codes.py::_init.doc"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/structures.py::CaseInsensitiveDict.__eq__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/structures.py::CaseInsensitiveDict.__eq__",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict.lower_items"
+   },
+   {
+    "cat": "ctor",
+    "from": "src/requests/structures.py::CaseInsensitiveDict.copy",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/utils.py::dict_to_sequence",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::SupportsItems.items"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/utils.py::should_bypass_proxies",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::should_bypass_proxies.get_proxy"
+   },
+   {
+    "cat": "call",
+    "from": "src/requests/utils.py::to_key_val_list",
+    "note": "scip",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::SupportsItems.items"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__author__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__author_email__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__build__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__cake__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__copyright__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__description__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__license__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__title__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__url__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/status_codes.py::codes.codes"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/_internal_utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::builtin_str"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/adapters.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::basestring"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/adapters.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/utils.py::DEFAULT_CA_BUNDLE_PATH.DEFAULT_CA_BUNDLE_PATH"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/auth.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::basestring"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/auth.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::str"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/help.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__version__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/models.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::basestring"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/models.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::builtin_str"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/models.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/status_codes.py::codes.codes"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/sessions.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/models.py::DEFAULT_REDIRECT_LIMIT.DEFAULT_REDIRECT_LIMIT"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/sessions.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/models.py::REDIRECT_STATI.REDIRECT_STATI"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/sessions.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/status_codes.py::codes.codes"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/sessions.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/utils.py::DEFAULT_PORTS.DEFAULT_PORTS"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/sessions.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/__version__.py::__version__"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/_internal_utils.py::HEADER_VALIDATORS"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/_internal_utils.py::_HEADER_VALIDATORS_BYTE"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/_internal_utils.py::_HEADER_VALIDATORS_STR"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::bytes"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::integer_types"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::is_urllib3_1"
+   },
+   {
+    "cat": "import",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS",
+    "to": "src/requests/compat.py::str"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/packages.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/__init__.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/utils.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/api.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/_types.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/api.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/sessions.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/help.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/__version__.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/hooks.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/_types.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/models.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/_types.py"
+   },
+   {
+    "cat": "import-submodule",
+    "from": "src/requests/utils.py",
+    "note": "scip",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/certs.py"
+   }
+  ],
+  "false_positive_reasons": {
+   "right name, wrong definition (R-1)": 1,
+   "unexplained": 185
+  },
+  "false_positives": [
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::SOCKSProxyManager",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidSchema"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::__init__"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::init_poolmanager"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::__setstate__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::init_poolmanager"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_connection_pool_key_attributes",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::_urllib3_request_context"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_response",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_response",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_response",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Response"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_response",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::build_response",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_encoding_from_headers"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::proxy_manager_for"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidProxyURL"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::prepend_scheme_if_needed"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::build_connection_pool_key_attributes"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::proxy_manager_for"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidProxyURL"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::prepend_scheme_if_needed"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::get_connection_with_tls_context",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::proxy_headers",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::proxy_headers",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::proxy_manager_for",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::SOCKSProxyManager"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::proxy_manager_for",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::proxy_headers"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::proxy_manager_for",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::request_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::request_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::select_proxy"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::request_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::urldefragauth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::add_headers"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::build_response"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::cert_verify"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::get_connection_with_tls_context"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::request_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ConnectTimeout"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidHeader"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ProxyError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ReadTimeout"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::RetryError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/adapters.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::SSLError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::__call__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::__call__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::build_digest_header"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::__call__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::init_per_thread_state"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::handle_401",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::build_digest_header"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::handle_401",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/auth.py::handle_401",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::parse_dict_header"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/compat.py",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/compat.py::_resolve_char_detection"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::__delitem__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::remove_cookie_by_name"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::__getitem__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::_find_no_duplicates"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::__setitem__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::set"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::_find_no_duplicates",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::CookieConflictError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::copy",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::copy",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_policy"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::get",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::_find_no_duplicates"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::get_full_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::get_origin_req_host",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_host"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::host",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_host"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::items",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::iteritems"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::keys",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::iterkeys"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::origin_req_host",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_origin_req_host"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::set",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::create_cookie"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::set",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::morsel_to_cookie"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::set",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::remove_cookie_by_name"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::set",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::set_cookie"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::unverifiable",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::is_unverifiable"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::update",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::set_cookie"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/cookies.py::values",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::itervalues"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__exit__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::close"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::default_hooks"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::register_hook"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::__iter__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::iter_content"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::_encode_files",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::guess_filename"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::_encode_files",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::_encode_params",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::to_key_val_list"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::content",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::iter_content"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::copy",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::_copy_cookie_jar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::copy",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::generate",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ChunkedEncodingError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::generate",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::ContentDecodingError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::generate",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::SSLError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::iter_content",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::StreamConsumedError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::iter_content",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::iter_slices"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::iter_content",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::stream_decode_response_unicode"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::iter_lines",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::iter_content"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::json",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::JSONDecodeError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::json",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::content"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::json",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::guess_json_utf"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::links",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::parse_header_links"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::ok",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::raise_for_status"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_auth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_body"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_cookies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_headers"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_hooks"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_method"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::HTTPBasicAuth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_content_length"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_body",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidJSONError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_body",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::_encode_files"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_body",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::_encode_params"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_body",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::prepare_content_length"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_body",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::super_len"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_content_length",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::super_len"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_cookies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_cookies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::get_cookie_header"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_headers",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_headers",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_headers",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::check_header_validity"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_hooks",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::register_hook"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_method",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::unicode_is_ascii"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidURL"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::MissingSchema"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::_encode_params"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::_get_idna_encoded_host"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::prepare_url",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::requote_uri"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/models.py::raise_for_status",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::HTTPError"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__exit__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::close"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/adapters.py::HTTPAdapter"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::default_hooks"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::mount"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::__init__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::default_headers"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::delete",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::get",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::get_adapter",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::InvalidSchema"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::get_redirect_target",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::head",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::merge_environment_settings",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_setting"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::merge_environment_settings",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_environ_proxies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::options",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::patch",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::post",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::RequestsCookieJar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::cookiejar_from_dict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::merge_cookies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::PreparedRequest"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_hooks"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_setting"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::prepare_request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_netrc_auth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::put",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::should_strip_auth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_auth",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_netrc_auth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_proxies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_proxies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/auth.py::_basic_auth_str"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_proxies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::get_auth_from_url"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::rebuild_proxies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::resolve_proxies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/models.py::Request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::merge_environment_settings"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::prepare_request"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::request",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::send"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_internal_utils.py::to_native_string"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::merge_cookies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/exceptions.py::TooManyRedirects"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::get_redirect_target"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::rebuild_auth"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::rebuild_method"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::rebuild_proxies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::send"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::requote_uri"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::resolve_redirects",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::rewind_body"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/_types.py::is_prepared"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/cookies.py::extract_cookies_to_jar"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/hooks.py::dispatch_hook"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::get_adapter"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/sessions.py::resolve_redirects"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/sessions.py::send",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::resolve_proxies"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/structures.py::__eq__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/structures.py::__eq__",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::lower_items"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/structures.py::copy",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/structures.py::CaseInsensitiveDict"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/utils.py::proxy_bypass",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::proxy_bypass_registry"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/utils.py::should_bypass_proxies",
+    "reason": "unexplained",
+    "rel": "CALLS",
+    "to": "src/requests/utils.py::proxy_bypass"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/exceptions.py::ConnectionError",
+    "reason": "unexplained",
+    "rel": "HERITAGE",
+    "to": "src/requests/exceptions.py::RequestException"
+   },
+   {
+    "confidence": 0.9,
+    "from": "src/requests/__init__.py",
+    "reason": "right name, wrong definition (R-1)",
+    "rel": "IMPORTS_FROM",
+    "to": "src/requests/__init__.py"
+   }
+  ],
+  "heritage_relation": {
+   "match": 33
+  },
+  "left_out_shadowed": {
+   "edges": 8,
+   "names": [
+    "ConnectionError"
+   ]
+  },
+  "overall": {
+   "f1": 0.559679037111334,
+   "fn": 253,
+   "fp": 186,
+   "precision": 0.6,
+   "recall": 0.5244360902255639,
+   "tp": 279
+  },
+  "precision_by_confidence": {
+   "0.9": 0.6
+  },
+  "recall_by_category": {
+   "call": 0.1619047619047619,
+   "ctor": 0.22916666666666666,
+   "heritage": 1.0,
+   "import": 0.8565022421524664,
+   "import-package": 1.0,
+   "import-submodule": 0.2727272727272727
+  }
+ },
+ "handwritten": {
+  "by_relation": {
+   "CALLS": {
+    "f1": 0.18480492813141686,
+    "fn": 213,
+    "fp": 184,
+    "precision": 0.1965065502183406,
+    "recall": 0.1744186046511628,
+    "tp": 45
+   },
+   "HERITAGE": {
+    "f1": 0.9850746268656716,
+    "fn": 0,
+    "fp": 1,
+    "precision": 0.9705882352941176,
+    "recall": 1.0,
+    "tp": 33
+   },
+   "IMPORTS": {
+    "f1": 0.889655172413793,
+    "fn": 32,
+    "fp": 0,
+    "precision": 1.0,
+    "recall": 0.8012422360248447,
+    "tp": 129
+   },
+   "IMPORTS_FROM": {
+    "f1": 0.9411764705882354,
+    "fn": 8,
+    "fp": 1,
+    "precision": 0.9863013698630136,
+    "recall": 0.9,
+    "tp": 72
+   }
+  },
+  "overall": {
+   "f1": 0.559679037111334,
+   "fn": 253,
+   "fp": 186,
+   "precision": 0.6,
+   "recall": 0.5244360902255639,
+   "tp": 279
+  }
+ },
+ "without_tests": {
+  "by_relation": {
+   "CALLS": {
+    "f1": 0.18480492813141686,
+    "fn": 213,
+    "fp": 184,
+    "precision": 0.1965065502183406,
+    "recall": 0.1744186046511628,
+    "tp": 45
+   },
+   "HERITAGE": {
+    "f1": 0.9850746268656716,
+    "fn": 0,
+    "fp": 1,
+    "precision": 0.9705882352941176,
+    "recall": 1.0,
+    "tp": 33
+   },
+   "IMPORTS": {
+    "f1": 0.889655172413793,
+    "fn": 32,
+    "fp": 0,
+    "precision": 1.0,
+    "recall": 0.8012422360248447,
+    "tp": 129
+   },
+   "IMPORTS_FROM": {
+    "f1": 0.9411764705882354,
+    "fn": 8,
+    "fp": 1,
+    "precision": 0.9863013698630136,
+    "recall": 0.9,
+    "tp": 72
+   }
+  },
+  "overall": {
+   "f1": 0.559679037111334,
+   "fn": 253,
+   "fp": 186,
+   "precision": 0.6,
+   "recall": 0.5244360902255639,
+   "tp": 279
+  }
+ }
+}

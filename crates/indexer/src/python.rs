@@ -37,8 +37,13 @@ pub fn parse_python_file(
         ],
     )?;
 
+    // scope_stack  — node IDs:        "file::path", "path::Class", "path::Class.method"
+    // qname_stack  — dotted names:    "src.mod", "src.mod.Class", "src.mod.Class.method"
+    // class_stack  — bare class name or None (tracks the innermost enclosing class for self.*)
     let mut scope_stack: Vec<String> = vec![file_node_id.clone()];
-    let mut qname_stack: Vec<String> = vec![file_path.trim_end_matches(".py").replace('/', ".")];
+    let mut qname_stack: Vec<String> =
+        vec![file_path.trim_end_matches(".py").replace('/', ".")];
+    let mut class_stack: Vec<Option<String>> = vec![]; // None = inside function/module, Some(name) = inside class
 
     walk_node(
         conn,
@@ -47,6 +52,7 @@ pub fn parse_python_file(
         file_path,
         &mut scope_stack,
         &mut qname_stack,
+        &mut class_stack,
     )?;
 
     Ok(())
@@ -59,10 +65,14 @@ fn walk_node(
     file_path: &str,
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
+    class_stack: &mut Vec<Option<String>>,
 ) -> Result<()> {
     let kind = node.kind();
 
     match kind {
+        // ------------------------------------------------------------------
+        // class_definition
+        // ------------------------------------------------------------------
         "class_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
@@ -73,50 +83,101 @@ fn walk_node(
                 let sig = extract_signature(node, source, "class");
                 let doc = extract_docstring(node, source);
 
-                insert_node(conn, &id, "class", &name, &qname, file_path, start_line, end_line, node, &sig, &doc)?;
+                insert_node(
+                    conn, &id, "class", &name, &qname, file_path,
+                    start_line, end_line, node, &sig, &doc,
+                )?;
+
+                // Change 2 — INHERITS: extract base-class names from argument_list
+                // Tree-sitter-python puts base classes under field "superclasses" →
+                // which is an argument_list node.
+                if let Some(bases_node) = node.child_by_field_name("superclasses") {
+                    extract_base_classes(conn, file_path, &id, bases_node, source)?;
+                }
 
                 scope_stack.push(id);
-                qname_stack.push(name);
+                qname_stack.push(name.clone());
+                class_stack.push(Some(name)); // entering a class scope
+
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
-                        walk_node(conn, child, source, file_path, scope_stack, qname_stack)?;
+                        walk_node(conn, child, source, file_path,
+                                  scope_stack, qname_stack, class_stack)?;
                     }
                 }
+
+                class_stack.pop();
                 qname_stack.pop();
                 scope_stack.pop();
                 return Ok(());
             }
         }
-        "function_definition" => {
+
+        // ------------------------------------------------------------------
+        // function_definition (also covers async_function_definition via
+        // the generic child loop — tree-sitter uses "function_definition"
+        // for both sync and async in some grammar versions; we match both)
+        // ------------------------------------------------------------------
+        "function_definition" | "decorated_definition" => {
+            // For decorated_definition we walk children to find the real def
+            if kind == "decorated_definition" {
+                for i in 0..node.child_count() {
+                    if let Some(child) = node.child(i) {
+                        walk_node(conn, child, source, file_path,
+                                  scope_stack, qname_stack, class_stack)?;
+                    }
+                }
+                return Ok(());
+            }
+
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
                 let parent_qname = qname_stack.last().cloned().unwrap_or_default();
                 let qname = format!("{parent_qname}.{name}");
                 let parent_scope = scope_stack.last().cloned().unwrap_or_default();
+
+                // Change 1 — Enclosing-class qualification:
+                // If the parent scope is a class node its ID is "file::ClassName".
+                // Method ID must be "file::ClassName.method" to be found by the resolver.
                 let id = if parent_scope.starts_with("file::") {
+                    // Top-level function: no class prefix
                     format!("{file_path}::{name}")
                 } else {
+                    // Method: parent_scope is "file::ClassName" (or deeper nesting)
                     format!("{parent_scope}.{name}")
                 };
+
                 let start_line = node.start_position().row as i64 + 1;
                 let end_line = node.end_position().row as i64 + 1;
                 let sig = extract_signature(node, source, "def");
                 let doc = extract_docstring(node, source);
 
-                insert_node(conn, &id, "func", &name, &qname, file_path, start_line, end_line, node, &sig, &doc)?;
+                insert_node(
+                    conn, &id, "func", &name, &qname, file_path,
+                    start_line, end_line, node, &sig, &doc,
+                )?;
 
                 scope_stack.push(id);
                 qname_stack.push(name);
+                class_stack.push(None); // entering a function — not a class scope
+
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
-                        walk_node(conn, child, source, file_path, scope_stack, qname_stack)?;
+                        walk_node(conn, child, source, file_path,
+                                  scope_stack, qname_stack, class_stack)?;
                     }
                 }
+
+                class_stack.pop();
                 qname_stack.pop();
                 scope_stack.pop();
                 return Ok(());
             }
         }
+
+        // ------------------------------------------------------------------
+        // import_statement: `import a.b`, `import a as x`
+        // ------------------------------------------------------------------
         "import_statement" => {
             let line = node.start_position().row as i64 + 1;
             let raw = node_text(node, source);
@@ -132,19 +193,25 @@ fn walk_node(
                     (part, None)
                 };
                 conn.execute(
-                    "INSERT INTO imports (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
+                    "INSERT INTO imports
+                     (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                      VALUES (?1, ?2, NULL, ?3, 0, 0, ?4)",
                     params![file_path, module_path, alias, line],
                 )?;
             }
         }
+
+        // ------------------------------------------------------------------
+        // import_from_statement: `from X import Y, Z as W, *`
+        // ------------------------------------------------------------------
         "import_from_statement" => {
             let line = node.start_position().row as i64 + 1;
             let raw = node_text(node, source);
             let is_reexport = if file_path.ends_with("__init__.py") { 1 } else { 0 };
             if let Some((from_part, import_part)) = raw.split_once(" import ") {
                 let module_path = from_part.trim_start_matches("from").trim();
-                let import_part = import_part.trim().trim_matches(|c| c == '(' || c == ')');
+                let import_part =
+                    import_part.trim().trim_matches(|c| c == '(' || c == ')');
                 for item in import_part.split(',') {
                     let item = item.trim();
                     if item.is_empty() {
@@ -152,7 +219,9 @@ fn walk_node(
                     }
                     if item == "*" {
                         conn.execute(
-                            "INSERT INTO imports (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
+                            "INSERT INTO imports
+                             (file_path, module_path, symbol_name, alias,
+                              is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, NULL, NULL, 1, ?3, ?4)",
                             params![file_path, module_path, is_reexport, line],
                         )?;
@@ -163,38 +232,96 @@ fn walk_node(
                             (item, None)
                         };
                         conn.execute(
-                            "INSERT INTO imports (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
+                            "INSERT INTO imports
+                             (file_path, module_path, symbol_name, alias,
+                              is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-                            params![file_path, module_path, sym, alias, is_reexport, line],
+                            params![file_path, module_path, sym, alias,
+                                    is_reexport, line],
                         )?;
                     }
                 }
             }
         }
+
+        // ------------------------------------------------------------------
+        // call expression — record an unresolved_ref
+        // ------------------------------------------------------------------
         "call" => {
             if let Some(func_node) = node.child_by_field_name("function") {
                 let raw_symbol = node_text(func_node, source);
                 let line = node.start_position().row as i64 + 1;
                 if let Some(src_id) = scope_stack.last() {
+                    // Change 4 prep — record the innermost enclosing class so the
+                    // resolver can resolve self.*/cls.*/super().*
+                    let enclosing_class: Option<&str> = class_stack
+                        .iter()
+                        .rev()
+                        .find_map(|c| c.as_deref());
+
                     conn.execute(
-                        "INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line)
-                         VALUES (?1, ?2, 'calls', ?3, ?4)",
-                        params![src_id, raw_symbol, file_path, line],
+                        "INSERT INTO unresolved_refs
+                         (src_id, raw_symbol, kind, file_path, line, enclosing_class)
+                         VALUES (?1, ?2, 'calls', ?3, ?4, ?5)",
+                        params![src_id, raw_symbol, file_path, line, enclosing_class],
                     )?;
                 }
             }
         }
+
         _ => {}
     }
 
+    // Generic child walk (for nodes not handled above)
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            walk_node(conn, child, source, file_path, scope_stack, qname_stack)?;
+            walk_node(conn, child, source, file_path,
+                      scope_stack, qname_stack, class_stack)?;
         }
     }
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Change 2 — INHERITS: extract base classes from the class argument_list
+// and insert unresolved_refs of kind 'inherits' for the resolver to handle.
+// ---------------------------------------------------------------------------
+fn extract_base_classes(
+    conn: &Connection,
+    file_path: &str,
+    class_id: &str,
+    bases_node: Node,
+    source: &[u8],
+) -> Result<()> {
+    let line = bases_node.start_position().row as i64 + 1;
+    // The argument_list / superclasses node contains comma-separated base expressions.
+    // We walk named children; plain identifiers and attribute accesses are both valid.
+    for i in 0..bases_node.named_child_count() {
+        if let Some(base) = bases_node.named_child(i as u32) {
+            let base_kind = base.kind();
+            // Skip keyword arguments (e.g. metaclass=ABCMeta)
+            if base_kind == "keyword_argument" {
+                continue;
+            }
+            let base_text = node_text(base, source);
+            if base_text.is_empty() || base_text == "object" {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO unresolved_refs
+                 (src_id, raw_symbol, kind, file_path, line, enclosing_class)
+                 VALUES (?1, ?2, 'inherits', ?3, ?4, NULL)",
+                params![class_id, base_text, file_path, line],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Node insertion helpers
+// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 fn insert_node(
@@ -217,17 +344,11 @@ fn insert_node(
             kb_l0_sig, kb_l1_contract
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
-            id,
-            kind,
-            name,
-            qname,
-            file_path,
-            start_line,
-            end_line,
+            id, kind, name, qname, file_path,
+            start_line, end_line,
             node.start_byte() as i64,
             node.end_byte() as i64,
-            sig,
-            doc,
+            sig, doc,
         ],
     )?;
     conn.execute(

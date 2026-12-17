@@ -85,7 +85,9 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             raw_symbol      TEXT NOT NULL,
             kind            TEXT NOT NULL,
             file_path       TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
-            line            INTEGER NOT NULL
+            line            INTEGER NOT NULL,
+            -- enclosing class name, used by resolver to resolve self.x and super().x calls
+            enclosing_class TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path);

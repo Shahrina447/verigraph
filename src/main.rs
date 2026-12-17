@@ -36,7 +36,11 @@ enum Commands {
 #[derive(Serialize)]
 struct BenchEdge {
     src: String,
+    src_file: String,
+    src_kind: String,
     dst: String,
+    dst_file: String,
+    dst_kind: String,
     kind: String,
     line: Option<i64>,
     confidence: f64,
@@ -69,16 +73,19 @@ fn main() -> Result<()> {
             // Pass 2: Scope-strict edge resolution (no global name guessing)
             let r_stats = resolver::resolve_edges(&conn)?;
             println!(
-                "Resolved calls: {} | Resolved imports: {} | Dropped (ext/ambiguous): {}",
+                "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {}",
                 r_stats.resolved_calls,
                 r_stats.resolved_imports,
+                r_stats.resolved_inherits,
                 r_stats.dropped_external_or_ambiguous
             );
         }
         Commands::ExportBench { db, out } => {
             let conn = Connection::open(&db)?;
             let mut stmt = conn.prepare(
-                "SELECT s.qualified_name, d.qualified_name, e.kind, e.call_line, e.confidence, e.source_tier
+                "SELECT s.qualified_name, s.file_path, s.kind,
+                        d.qualified_name, d.file_path, d.kind,
+                        e.kind, e.call_line, e.confidence, e.source_tier
                  FROM edges e
                  JOIN nodes s ON s.id = e.src_id
                  JOIN nodes d ON d.id = e.dst_id
@@ -89,11 +96,15 @@ fn main() -> Result<()> {
                 .query_map([], |r| {
                     Ok(BenchEdge {
                         src: r.get(0)?,
-                        dst: r.get(1)?,
-                        kind: r.get(2)?,
-                        line: r.get(3)?,
-                        confidence: r.get(4)?,
-                        source_tier: r.get(5)?,
+                        src_file: r.get(1)?,
+                        src_kind: r.get(2)?,
+                        dst: r.get(3)?,
+                        dst_file: r.get(4)?,
+                        dst_kind: r.get(5)?,
+                        kind: r.get(6)?,
+                        line: r.get(7)?,
+                        confidence: r.get(8)?,
+                        source_tier: r.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
