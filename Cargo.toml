@@ -17,8 +17,13 @@ edition = "2024"
 anyhow.workspace = true
 clap.workspace = true
 rusqlite.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 indexer = { path = "crates/indexer" }
 resolver = { path = "crates/resolver" }
+
+
 
 [workspace.dependencies]
 anyhow = "1.0.105"

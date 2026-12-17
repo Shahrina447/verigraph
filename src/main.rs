@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
+use serde::Serialize;
+use std::fs;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -20,6 +22,25 @@ enum Commands {
         #[arg(long, default_value = "verigraph.db")]
         db: PathBuf,
     },
+    /// Export resolved edges to canonical JSON for PipesHub B1 evaluation
+    ExportBench {
+        /// Path to the SQLite database
+        #[arg(long, default_value = "requests.db")]
+        db: PathBuf,
+        /// Path to the output JSON file
+        #[arg(long, default_value = "results/requests_edges.json")]
+        out: PathBuf,
+    },
+}
+
+#[derive(Serialize)]
+struct BenchEdge {
+    src: String,
+    dst: String,
+    kind: String,
+    line: Option<i64>,
+    confidence: f64,
+    source_tier: String,
 }
 
 fn main() -> Result<()> {
@@ -53,6 +74,39 @@ fn main() -> Result<()> {
                 r_stats.resolved_imports,
                 r_stats.dropped_external_or_ambiguous
             );
+        }
+        Commands::ExportBench { db, out } => {
+            let conn = Connection::open(&db)?;
+            let mut stmt = conn.prepare(
+                "SELECT s.qualified_name, d.qualified_name, e.kind, e.call_line, e.confidence, e.source_tier
+                 FROM edges e
+                 JOIN nodes s ON s.id = e.src_id
+                 JOIN nodes d ON d.id = e.dst_id
+                 ORDER BY e.kind, s.qualified_name, d.qualified_name",
+            )?;
+
+            let edges: Vec<BenchEdge> = stmt
+                .query_map([], |r| {
+                    Ok(BenchEdge {
+                        src: r.get(0)?,
+                        dst: r.get(1)?,
+                        kind: r.get(2)?,
+                        line: r.get(3)?,
+                        confidence: r.get(4)?,
+                        source_tier: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+
+            let json = serde_json::to_string_pretty(&edges)?;
+            fs::write(&out, json)?;
+            println!("Exported {} edges -> {}", edges.len(), out.display());
         }
     }
 
