@@ -16,8 +16,15 @@ def load_edges(path: Path):
             if not line:
                 continue
             row = json.loads(line)
+            # Skip edges that touch test files
+            if _is_test(row["from"]) or _is_test(row["to"]):
+                continue
             by_rel[row["rel"]].add((row["from"], row["to"]))
     return by_rel
+
+
+def _is_test(ep: str) -> bool:
+    return ep.startswith("tests/") or "/tests/" in ep
 
 pred = load_edges(pred_path)
 truth = load_edges(truth_path)

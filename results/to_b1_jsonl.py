@@ -1,134 +1,61 @@
-"""
-Convert results/<name>_edges.json -> results/<name>.edges.jsonl
-in the format expected by cg_eval.score_tool.
-
-Each output line has: rel, from, to, confidence
-
-The input edges now carry src_file, src_kind, dst_file, dst_kind so we can
-build precise endpoints without guessing.
-
-Usage:
-    python results/to_b1_jsonl.py results/requests_edges.json
-    python results/to_b1_jsonl.py results/requests_edges.json --out results/requests.edges.jsonl
-"""
-
-import argparse
+#!/usr/bin/env python3
+"""Convert verigraph SQLite DB edges to PipesHub B1 edges.jsonl format."""
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
+db_path = sys.argv[1] if len(sys.argv) > 1 else "requests.db"
+out_path = sys.argv[2] if len(sys.argv) > 2 else "results/requests.edges.jsonl"
 
-def sym_from_qname(qname: str, file_path: str) -> str:
-    """Strip the file-module prefix from a qualified name, returning just the symbol part."""
-    # qname looks like "src.requests.adapters.HTTPAdapter.send"
-    # file_path looks like "src/requests/adapters.py"
-    mod_prefix = file_path.removesuffix(".py").replace("/", ".")
-    if qname.startswith(mod_prefix + "."):
-        return qname[len(mod_prefix) + 1:]
-    # Fallback: last component
-    return qname.split(".")[-1]
+conn = sqlite3.connect(db_path)
+conn.row_factory = sqlite3.Row
 
-
-def node_kind_to_scorer_kind(node_kind: str, sym: str) -> str:
-    """Map verigraph node kind + symbol shape to the scorer's kind label."""
-    if node_kind == "class":
-        return "class"
-    if node_kind == "file":
-        return None  # file-level endpoints have no :: suffix
-    # func: method if the symbol contains a dot (Class.method), else function
-    if "." in sym:
-        return "method"
-    return "function"
-
-
-def make_endpoint(qname: str, file_path: str, node_kind: str) -> str:
-    """Build a scorer endpoint string from verigraph fields."""
-    if node_kind == "file":
+def format_endpoint(node_id: str, kind: str, file_path: str) -> str:
+    if kind == "file":
         return file_path
+    # node_id is "path/to/file.py::Symbol" or "path/to/file.py::ClassName.method"
+    sym = node_id.split("::", 1)[1] if "::" in node_id else node_id
+    if kind == "func":
+        b1_kind = "method" if "." in sym else "function"
+    elif kind == "class":
+        b1_kind = "class"
+    else:
+        b1_kind = kind
+    return f"{file_path}::{b1_kind}:{sym}"
 
-    sym = sym_from_qname(qname, file_path)
-    kind_label = node_kind_to_scorer_kind(node_kind, sym)
-    if kind_label is None:
-        return file_path
-    return f"{file_path}::{kind_label}:{sym}"
+rows = conn.execute("""
+    SELECT
+        e.kind AS rel,
+        e.confidence AS confidence,
+        s.id AS src_id, s.kind AS src_kind, s.file_path AS src_path,
+        d.id AS dst_id, d.kind AS dst_kind, d.file_path AS dst_path
+    FROM edges e
+    JOIN nodes s ON s.id = e.src_id
+    JOIN nodes d ON d.id = e.dst_id
+""").fetchall()
 
+rel_map = {
+    "calls": "CALLS",
+    "imports": "IMPORTS_FROM",
+    "symbol_import": "IMPORTS",
+    "inherits": "INHERITS",
+    "implements": "IMPLEMENTS",
+}
 
-def convert(input_path: Path, output_path: Path) -> int:
-    with input_path.open(encoding="utf-8") as f:
-        edges = json.load(f)
-
-    if not isinstance(edges, list):
-        print(f"ERROR: expected a JSON array in {input_path}", file=sys.stderr)
-        return 1
-
-    rel_map = {
-        "calls":         "CALLS",
-        "imports":       "IMPORTS_FROM",
-        "symbol_import": "IMPORTS",
-        "inherits":      "INHERITS",
-        "implements":    "IMPLEMENTS",
-    }
-
-    out_edges = []
-    skipped = 0
-
-    for e in edges:
-        kind = e.get("kind", "")
-        rel = rel_map.get(kind)
-        if rel is None:
-            skipped += 1
+Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+count = 0
+with open(out_path, "w") as f:
+    for r in rows:
+        rel = rel_map.get(r["rel"].lower())
+        if not rel:
             continue
+        f.write(json.dumps({
+            "rel": rel,
+            "from": format_endpoint(r["src_id"], r["src_kind"], r["src_path"]),
+            "to": format_endpoint(r["dst_id"], r["dst_kind"], r["dst_path"]),
+            "confidence": r["confidence"],
+        }) + "\n")
+        count += 1
 
-        confidence = e.get("confidence", 0.9)
-        has_rich = "src_file" in e and "src_kind" in e
-
-        if has_rich:
-            # IMPORTS_FROM → file-to-file; IMPORTS → file-to-symbol
-            if rel == "IMPORTS_FROM":
-                from_ep = e["src_file"]
-                to_ep   = e["dst_file"]
-            elif rel == "IMPORTS":
-                from_ep = e["src_file"]
-                to_ep   = make_endpoint(e["dst"], e["dst_file"], e["dst_kind"])
-            else:
-                from_ep = make_endpoint(e["src"], e["src_file"], e["src_kind"])
-                to_ep   = make_endpoint(e["dst"], e["dst_file"], e["dst_kind"])
-        else:
-            from_ep = e["src"]
-            to_ep   = e["dst"]
-
-        out_edges.append({"rel": rel, "from": from_ep, "to": to_ep, "confidence": confidence})
-
-    with output_path.open("w", encoding="utf-8") as out:
-        for edge in out_edges:
-            out.write(json.dumps(edge, ensure_ascii=False) + "\n")
-
-    print(f"Wrote {len(out_edges)} edges -> {output_path} (skipped {skipped} unknown kinds)")
-    return 0
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert verigraph edges JSON to scorer JSONL")
-    parser.add_argument("input", type=Path, help="Path to *_edges.json file")
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="Output .jsonl path (default: same dir, <stem>.edges.jsonl)",
-    )
-    args = parser.parse_args()
-
-    input_path: Path = args.input
-    if not input_path.exists():
-        print(f"ERROR: file not found: {input_path}", file=sys.stderr)
-        sys.exit(1)
-
-    output_path: Path = args.out or input_path.parent / (
-        input_path.stem.removesuffix("_edges") + ".edges.jsonl"
-    )
-
-    sys.exit(convert(input_path, output_path))
-
-
-if __name__ == "__main__":
-    main()
+print(f"Wrote {count} edges -> {out_path}")

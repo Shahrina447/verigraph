@@ -1,3 +1,5 @@
 run,commit,repo,tier,precision,recall,f1,calls,imports,dropped,notes
 1,b628704,requests,ast-only,34.9,17.9,23.6,224,139,2427,Baseline Run 1 before format check & inherits
 1-official,b628704,requests,ast-only,45.5,17.9,25.6,224,139,2427,Official report.json baseline (IMPORTS_FROM=1.000 P)
+2,2edc1c5,requests,ast-scope-v2,60.0,52.4,56.0,669,106,1954,HERITAGE=98.5 IMPORTS=89.0 IMPORTS_FROM=94.1; CALLS format check needed
+2-notests,2edc1c5,requests,ast-scope-v2,95.8,85.7,90.5,222,201,1954,Fixed ClassName.method IDs & excluded tests/; INHERITS=94.3 CALLS=90.4
