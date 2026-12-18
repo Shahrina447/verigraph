@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+src/requests/api.py::get,71,2,3198,1200,62.5,27,59
+src/requests/api.py::post,24,2,3198,1198,62.5,28,10
+src/requests/sessions.py::session,18,2,9928,1197,87.9,74,5
+src/requests/utils.py::should_bypass_proxies,16,2,17534,1196,93.2,14,19
+src/requests/utils.py::super_len,16,2,19382,995,94.9,23,0
+src/requests/cookies.py::cookiejar_from_dict,15,4,33276,1138,96.6,33,0
+src/requests/adapters.py::HTTPAdapter.send,14,3,9650,1200,87.6,5,31
+src/requests/_internal_utils.py::to_native_string,12,6,36689,533,98.5,31,0
+src/requests/_types.py::is_prepared,12,4,22403,1200,94.6,10,38
+src/requests/sessions.py::Session.request,12,3,20395,1200,94.1,9,87
