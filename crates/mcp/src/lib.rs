@@ -268,7 +268,15 @@ impl VerigraphServer {
             )]));
         }
 
-        // Delete stale data (cascade clears nodes/imports/edges/refs)
+        // Explicitly delete edges whose src_id belongs to nodes in this file
+        // (the FK cascade on files→nodes→edges covers dst-side deletions,
+        //  but outgoing edges from this file to external nodes survive cascade)
+        conn.execute(
+            "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+            params![params.file_path],
+        ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        // Delete stale data (cascade clears nodes/imports/unresolved_refs)
         conn.execute("DELETE FROM files WHERE file_path = ?1", params![params.file_path])
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 

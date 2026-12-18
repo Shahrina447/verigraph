@@ -54,6 +54,11 @@ pub fn index_file(
         return Ok(false);
     }
 
+    // Delete outgoing edges before cascade so stale cross-file edges don't accumulate
+    conn.execute(
+        "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+        params![rel_path],
+    )?;
     conn.execute("DELETE FROM files WHERE file_path = ?1", params![rel_path])?;
     conn.execute(
         "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
