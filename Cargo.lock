@@ -548,6 +548,8 @@ name = "mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "indexer",
+ "resolver",
  "rmcp",
  "rusqlite",
  "serde",
@@ -555,6 +557,7 @@ dependencies = [
  "slicer",
  "tokio",
  "verifier",
+ "xxhash-rust",
 ]
 
 [[package]]

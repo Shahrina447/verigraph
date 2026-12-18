@@ -86,9 +86,17 @@ pub fn slice_context(
         }
     }
 
-    // Rank: target first, then smallest hop, then highest inbound_count (core hubs)
+    // Rank: target first, then smallest hop, then calls/inherits before imports,
+    // then highest inbound_count (core hubs last tiebreak)
     candidates.sort_by(|a, b| {
+        let edge_priority = |dir: &str| match dir {
+            "target" => 0,
+            "caller" | "callee" => 1,
+            "parent" | "subclass" => 2,
+            _ => 3, // imports last
+        };
         a.1.cmp(&b.1)
+            .then_with(|| edge_priority(&a.2).cmp(&edge_priority(&b.2)))
             .then_with(|| b.0.inbound_count.cmp(&a.0.inbound_count))
             .then_with(|| a.0.qualified_name.cmp(&b.0.qualified_name))
     });
