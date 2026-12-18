@@ -1,14 +1,18 @@
+#[cfg(feature = "embeddings")]
+pub mod hybrid;
+mod watcher;
+
 use anyhow::Result;
 use rmcp::{
+    ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
-    ErrorData as McpError, ServerHandler, ServiceExt,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -17,8 +21,12 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SliceParams {
-    /// Node ID (e.g. src/requests/adapters.py::HTTPAdapter.send)
-    pub node_id: String,
+    /// Single target node ID (kept for backward compatibility)
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Multiple target node IDs for one deduplicated, shared-budget bundle
+    #[serde(default)]
+    pub node_ids: Option<Vec<String>>,
     #[serde(default = "default_budget")]
     pub budget: usize,
     #[serde(default = "default_hops")]
@@ -38,6 +46,15 @@ pub struct SearchParams {
     /// Maximum number of results to return
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Enable local embedding reranking when embeddings are available
+    #[serde(default)]
+    pub hybrid: Option<bool>,
+    /// Ollama embeddings endpoint
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Embedding model name exposed by Ollama
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -55,16 +72,56 @@ pub struct ReindexParams {
     pub file_path: String,
 }
 
-fn default_budget() -> usize { 1200 }
-fn default_hops() -> usize { 2 }
-fn default_limit() -> usize { 10 }
-fn default_trace_depth() -> usize { 3 }
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeadCodeParams {
+    /// Optional path prefix filter (e.g. "src/requests/")
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Maximum number of results to return
+    #[serde(default = "default_analysis_limit")]
+    pub limit: usize,
+    /// Exclude test files (paths containing "tests/" or "test_")
+    #[serde(default = "default_true")]
+    pub exclude_tests: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct HotspotParams {
+    /// Optional path prefix filter (e.g. "src/requests/")
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Maximum number of results to return
+    #[serde(default = "default_analysis_limit")]
+    pub limit: usize,
+    /// Minimum total degree (inbound + outbound) to include
+    #[serde(default)]
+    pub min_degree: usize,
+}
+
+fn default_budget() -> usize {
+    1200
+}
+fn default_hops() -> usize {
+    2
+}
+fn default_limit() -> usize {
+    10
+}
+fn default_analysis_limit() -> usize {
+    50
+}
+fn default_trace_depth() -> usize {
+    3
+}
+fn default_true() -> bool {
+    true
+}
 
 // ---------------------------------------------------------------------------
 // Result types for new tools
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct SearchHit {
     node_id: String,
     kind: String,
@@ -96,6 +153,21 @@ pub struct VerigraphServer {
 impl VerigraphServer {
     pub fn new(db_path: PathBuf, repo_root: PathBuf) -> Result<Self> {
         let conn = Connection::open(&db_path)?;
+        let has_schema: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_schema {
+            eprintln!(
+                "[verigraph] warning: '{}' has no indexed tables (run `verigraph index {} --db {}`)",
+                db_path.display(),
+                repo_root.display(),
+                db_path.display()
+            );
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             repo_root,
@@ -106,28 +178,50 @@ impl VerigraphServer {
     // -----------------------------------------------------------------------
     // Tool 1: slice context (existing)
     // -----------------------------------------------------------------------
-    #[tool(description = "Return a token-budgeted 3-level zoom (L0/L1/L2) subgraph context slice around a Python symbol node.")]
+    #[tool(
+        description = "Return a token-budgeted 3-level zoom (L0/L1/L2) subgraph context slice around a Python symbol node."
+    )]
     async fn verigraph_slice_context(
         &self,
         Parameters(params): Parameters<SliceParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
-        let slice = slicer::slice_context(
-            &conn, &self.repo_root, &params.node_id, params.budget, params.hops,
-        ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(slice.to_markdown())]))
+        let mut targets = params.node_ids.unwrap_or_default();
+        if let Some(single) = params.node_id {
+            if !targets.contains(&single) {
+                targets.insert(0, single);
+            }
+        }
+        if targets.is_empty() {
+            return Err(McpError::invalid_params(
+                "provide node_id or node_ids",
+                None,
+            ));
+        }
+        let slice =
+            slicer::slice_multi(&conn, &self.repo_root, &targets, params.budget, params.hops)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            slice.to_markdown(),
+        )]))
     }
 
     // -----------------------------------------------------------------------
     // Tool 2: verify file (existing)
     // -----------------------------------------------------------------------
-    #[tool(description = "Verify an edited Python file for syntax errors and broken callers against the indexed code graph.")]
+    #[tool(
+        description = "Verify an edited Python file for syntax errors and broken callers against the indexed code graph."
+    )]
     async fn verigraph_verify_file(
         &self,
         Parameters(params): Parameters<VerifyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
         let report = verifier::verify_python_file(&conn, &self.repo_root, &params.file_path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -139,50 +233,55 @@ impl VerigraphServer {
     // -----------------------------------------------------------------------
     // Tool 3: FTS5 symbol search — agents don't need exact node IDs
     // -----------------------------------------------------------------------
-    #[tool(description = "Search for a symbol by name or partial qualified name using full-text search. Returns node IDs, kinds, and file locations. Use this before slice_context when you don't know the exact node ID.")]
+    #[tool(
+        description = "Search for a symbol by name or partial qualified name using full-text search. Returns node IDs, kinds, and file locations. Use this before slice_context when you don't know the exact node ID."
+    )]
     async fn verigraph_search_symbol(
         &self,
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
 
-        // Try FTS5 first; fall back to LIKE if FTS query is invalid
-        let hits: Vec<SearchHit> = {
-            let fts_query = format!("{}*", params.query.replace('"', ""));
-            let mut stmt = conn.prepare(
+        let fts_query = format!("{}*", params.query.replace('"', ""));
+        let mut fts_stmt = conn
+            .prepare(
                 "SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line
-                 FROM kb_fts f
-                 JOIN nodes n ON n.id = f.node_id
-                 WHERE kb_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
-            ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-
-            let rows = stmt.query_map(
-                params![fts_query, params.limit as i64],
-                |r| Ok(SearchHit {
+             FROM kb_fts f
+             JOIN nodes n ON n.id = f.node_id
+             WHERE kb_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2",
+            )
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let fts_hits: Vec<SearchHit> = fts_stmt
+            .query_map(params![fts_query, 25i64], |r| {
+                Ok(SearchHit {
                     node_id: r.get(0)?,
                     kind: r.get(1)?,
                     qualified_name: r.get(2)?,
                     file_path: r.get(3)?,
                     start_line: r.get(4)?,
-                }),
-            ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                })
+            })
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .filter_map(|r| r.ok())
+            .collect();
 
-            rows.filter_map(|r| r.ok()).collect()
-        };
-
-        // If FTS returned nothing, fall back to substring match
-        let hits = if hits.is_empty() {
+        #[allow(unused_mut)]
+        let mut hits = if fts_hits.is_empty() {
             let pattern = format!("%{}%", params.query);
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, qualified_name, file_path, start_line
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, kind, qualified_name, file_path, start_line
                  FROM nodes
                  WHERE name LIKE ?1 OR qualified_name LIKE ?1
                  ORDER BY length(qualified_name)
                  LIMIT ?2",
-            ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                )
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             stmt.query_map(params![pattern, params.limit as i64], |r| {
                 Ok(SearchHit {
                     node_id: r.get(0)?,
@@ -191,11 +290,63 @@ impl VerigraphServer {
                     file_path: r.get(3)?,
                     start_line: r.get(4)?,
                 })
-            }).map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .filter_map(|r| r.ok()).collect()
+            })
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .filter_map(|r| r.ok())
+            .collect()
         } else {
-            hits
+            fts_hits.clone()
         };
+
+        #[cfg(feature = "embeddings")]
+        if params.hybrid == Some(true) {
+            let has_embeddings: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_embeddings')
+                 AND EXISTS(SELECT 1 FROM node_embeddings LIMIT 1)",
+                [],
+                |r| r.get(0),
+            ).unwrap_or(false);
+
+            if has_embeddings {
+                let model = params.model.as_deref().unwrap_or("nomic-embed-text");
+                let query = [params.query.as_str()];
+                if let Ok(mut vectors) =
+                    hybrid::fetch_embeddings(params.endpoint.as_deref(), model, &query)
+                {
+                    if let Some(query_vec) = vectors.pop() {
+                        if let Ok(vec_ids) =
+                            hybrid::vector_top_k_for_model(&conn, &query_vec, 25, model)
+                        {
+                            let fts_ids: Vec<String> =
+                                fts_hits.iter().map(|hit| hit.node_id.clone()).collect();
+                            let ranked = hybrid::rrf_fuse(&fts_ids, &vec_ids, params.limit);
+                            let mut fused = Vec::with_capacity(ranked.len());
+                            for (node_id, _) in ranked {
+                                if let Ok(hit) = conn.query_row(
+                                    "SELECT id, kind, qualified_name, file_path, start_line
+                                     FROM nodes WHERE id = ?1",
+                                    params![node_id],
+                                    |r| {
+                                        Ok(SearchHit {
+                                            node_id: r.get(0)?,
+                                            kind: r.get(1)?,
+                                            qualified_name: r.get(2)?,
+                                            file_path: r.get(3)?,
+                                            start_line: r.get(4)?,
+                                        })
+                                    },
+                                ) {
+                                    fused.push(hit);
+                                }
+                            }
+                            if !fused.is_empty() {
+                                hits = fused;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let json = serde_json::to_string_pretty(&hits)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -205,12 +356,16 @@ impl VerigraphServer {
     // -----------------------------------------------------------------------
     // Tool 4: trace callers (blast-radius — who calls this symbol?)
     // -----------------------------------------------------------------------
-    #[tool(description = "Trace all callers of a symbol up to N hops. Use for blast-radius analysis: find everything that breaks if this symbol changes.")]
+    #[tool(
+        description = "Trace all callers of a symbol up to N hops. Use for blast-radius analysis: find everything that breaks if this symbol changes."
+    )]
     async fn verigraph_trace_callers(
         &self,
         Parameters(params): Parameters<TraceParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
         let nodes = trace_direction(&conn, &params.node_id, params.depth, "inbound")
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -222,12 +377,16 @@ impl VerigraphServer {
     // -----------------------------------------------------------------------
     // Tool 5: trace callees (dependency chain — what does this symbol call?)
     // -----------------------------------------------------------------------
-    #[tool(description = "Trace all callees of a symbol up to N hops. Use for dependency analysis: find everything this symbol depends on.")]
+    #[tool(
+        description = "Trace all callees of a symbol up to N hops. Use for dependency analysis: find everything this symbol depends on."
+    )]
     async fn verigraph_trace_callees(
         &self,
         Parameters(params): Parameters<TraceParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
         let nodes = trace_direction(&conn, &params.node_id, params.depth, "outbound")
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -239,63 +398,191 @@ impl VerigraphServer {
     // -----------------------------------------------------------------------
     // Tool 6: reindex a single file on-the-fly
     // -----------------------------------------------------------------------
-    #[tool(description = "Re-index a single Python file after an edit, updating the code graph without a full repo scan. Run this after saving a file to keep the graph current.")]
+    #[tool(
+        description = "Re-index a single Python file after an edit, updating the code graph without a full repo scan. Run this after saving a file to keep the graph current."
+    )]
     async fn verigraph_reindex_file(
         &self,
         Parameters(params): Parameters<ReindexParams>,
     ) -> Result<CallToolResult, McpError> {
-        let conn = self.conn.lock()
+        let conn = self
+            .conn
+            .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
 
-        let full_path = self.repo_root.join(&params.file_path);
-        let bytes = std::fs::read(&full_path)
-            .map_err(|e| McpError::internal_error(format!("read file: {e}"), None))?;
-
-        let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
-
-        // Check if file actually changed
-        let existing_hash: Option<String> = conn.query_row(
-            "SELECT content_hash FROM files WHERE file_path = ?1",
-            params![params.file_path],
-            |r| r.get(0),
-        ).optional().map_err(|e| McpError::internal_error(e.to_string(), None))?;
-
-        if existing_hash.as_deref() == Some(&hash) {
-            return Ok(CallToolResult::success(vec![ContentBlock::text(
-                format!("{{\"status\":\"unchanged\",\"file\":\"{}\" }}", params.file_path)
-            )]));
-        }
-
-        // Explicitly delete edges whose src_id belongs to nodes in this file
-        // (the FK cascade on files→nodes→edges covers dst-side deletions,
-        //  but outgoing edges from this file to external nodes survive cascade)
-        conn.execute(
-            "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-            params![params.file_path],
-        ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-
-        // Delete stale data (cascade clears nodes/imports/unresolved_refs)
-        conn.execute("DELETE FROM files WHERE file_path = ?1", params![params.file_path])
+        let reindexed = reindex_single_file(&conn, &self.repo_root, &params.file_path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let status = if reindexed { "reindexed" } else { "unchanged" };
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "{{\"status\":\"{status}\",\"file\":\"{}\" }}",
+            params.file_path
+        ))]))
+    }
 
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES (?1, ?2, 'python', ?3, ?4)",
-            params![params.file_path, hash, bytes.len() as i64, now],
-        ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    // -----------------------------------------------------------------------
+    // Tool 7: dead-code detection
+    // -----------------------------------------------------------------------
+    #[tool(
+        description = "Find potentially dead (unreferenced) functions and classes with zero inbound calls or inherits, excluding common entry points like dunder methods, main, and tests."
+    )]
+    async fn verigraph_find_dead_code(
+        &self,
+        Parameters(params): Parameters<DeadCodeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| McpError::internal_error("database lock poisoned", None))?;
 
-        indexer::python::parse_python_file(&conn, &params.file_path, &bytes)
+        let prefix_pattern = params
+            .path_prefix
+            .as_deref()
+            .map(|p| format!("{}%", p))
+            .unwrap_or_else(|| "%".to_string());
+
+        let sql = "
+            SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line,
+                   (SELECT COUNT(*) FROM edges e WHERE e.src_id = n.id AND e.kind = 'calls') AS outbound
+            FROM nodes n
+            WHERE n.kind IN ('func', 'class')
+              AND n.file_path LIKE ?1
+              AND (?2 = 0 OR (
+                  n.file_path NOT LIKE '%tests/%'
+                  AND n.file_path NOT LIKE '%test\\_%' ESCAPE '\\'
+              ))
+              AND NOT EXISTS (
+                  SELECT 1 FROM edges e
+                  WHERE e.dst_id = n.id
+                    AND e.kind IN ('calls', 'inherits', 'symbol_import')
+              )
+              AND n.name NOT LIKE '\\_\\_%\\_\\_' ESCAPE '\\'
+              AND n.name NOT LIKE 'test\\_%' ESCAPE '\\'
+              AND n.name NOT IN ('main', 'setup', 'teardown')
+            ORDER BY n.file_path, n.start_line
+            LIMIT ?3
+        ";
+
+        let mut stmt = conn
+            .prepare(sql)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        resolver::resolve_edges(&conn)
+        let rows = stmt
+            .query_map(
+                params![
+                    prefix_pattern,
+                    if params.exclude_tests { 1 } else { 0 },
+                    params.limit as i64
+                ],
+                |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "qualified_name": r.get::<_, String>(2)?,
+                        "file_path": r.get::<_, String>(3)?,
+                        "start_line": r.get::<_, i64>(4)?,
+                        "outbound_calls": r.get::<_, i64>(5)?,
+                    }))
+                },
+            )
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            format!("{{\"status\":\"reindexed\",\"file\":\"{}\" }}", params.file_path)
-        )]))
+        let payload = serde_json::json!({
+            "count": rows.len(),
+            "dead_code_candidates": rows
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    // -----------------------------------------------------------------------
+    // Tool 8: hotspot ranking
+    // -----------------------------------------------------------------------
+    #[tool(
+        description = "Rank architectural hotspots (high fan-in / high-degree functions and classes) so agents can identify fragile core symbols before making edits."
+    )]
+    async fn verigraph_find_hotspots(
+        &self,
+        Parameters(params): Parameters<HotspotParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| McpError::internal_error("database lock poisoned", None))?;
+
+        let prefix_pattern = params
+            .path_prefix
+            .as_deref()
+            .map(|p| format!("{}%", p))
+            .unwrap_or_else(|| "%".to_string());
+
+        let sql = "
+            WITH inbound AS (
+                SELECT dst_id AS id, COUNT(*) AS cnt
+                FROM edges
+                WHERE kind IN ('calls', 'inherits')
+                GROUP BY dst_id
+            ),
+            outbound AS (
+                SELECT src_id AS id, COUNT(*) AS cnt
+                FROM edges
+                WHERE kind IN ('calls', 'inherits')
+                GROUP BY src_id
+            )
+            SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line,
+                   COALESCE(i.cnt, 0) AS fan_in,
+                   COALESCE(o.cnt, 0) AS fan_out,
+                   COALESCE(i.cnt, 0) + COALESCE(o.cnt, 0) AS total_degree
+            FROM nodes n
+            LEFT JOIN inbound i ON i.id = n.id
+            LEFT JOIN outbound o ON o.id = n.id
+            WHERE n.kind IN ('func', 'class')
+              AND n.file_path LIKE ?1
+              AND (COALESCE(i.cnt, 0) + COALESCE(o.cnt, 0)) >= ?2
+            ORDER BY fan_in DESC, total_degree DESC
+            LIMIT ?3
+        ";
+
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let rows = stmt
+            .query_map(
+                params![
+                    prefix_pattern,
+                    params.min_degree as i64,
+                    params.limit as i64
+                ],
+                |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "qualified_name": r.get::<_, String>(2)?,
+                        "file_path": r.get::<_, String>(3)?,
+                        "start_line": r.get::<_, i64>(4)?,
+                        "fan_in": r.get::<_, i64>(5)?,
+                        "fan_out": r.get::<_, i64>(6)?,
+                        "total_degree": r.get::<_, i64>(7)?,
+                    }))
+                },
+            )
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let payload = serde_json::json!({
+            "count": rows.len(),
+            "hotspots": rows
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -367,9 +654,78 @@ impl ServerHandler for VerigraphServer {
     }
 }
 
+/// Check XXH3 hash and re-index/re-resolve a single Python file if changed.
+/// Returns `Ok(true)` if re-indexed, `Ok(false)` if unchanged.
+pub(crate) fn reindex_single_file(
+    conn: &Connection,
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<bool> {
+    let full_path = repo_root.join(rel_path);
+    let bytes = std::fs::read(&full_path)
+        .map_err(|e| anyhow::anyhow!("read file {}: {e}", full_path.display()))?;
+    let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
+
+    let existing_hash: Option<String> = conn
+        .query_row(
+            "SELECT content_hash FROM files WHERE file_path = ?1",
+            params![rel_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if existing_hash.as_deref() == Some(&hash) {
+        return Ok(false);
+    }
+
+    clear_file_records(conn, rel_path)?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    conn.execute(
+        "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+         VALUES (?1, ?2, 'python', ?3, ?4)",
+        params![rel_path, hash, bytes.len() as i64, now],
+    )?;
+
+    indexer::python::parse_python_file(conn, rel_path, &bytes)?;
+    resolver::resolve_edges(conn)?;
+
+    Ok(true)
+}
+
+/// Remove all indexed graph/FTS records for a deleted Python file.
+pub(crate) fn remove_deleted_file(conn: &Connection, rel_path: &str) -> Result<()> {
+    clear_file_records(conn, rel_path)?;
+    slicer::schema::refresh_call_counts(conn)?;
+    Ok(())
+}
+
+fn clear_file_records(conn: &Connection, rel_path: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+        params![rel_path],
+    )?;
+    conn.execute(
+        "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+        params![rel_path],
+    )?;
+    conn.execute("DELETE FROM files WHERE file_path = ?1", params![rel_path])?;
+    Ok(())
+}
+
 /// Start the Verigraph MCP server over stdio.
 pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf) -> Result<()> {
-    let server = VerigraphServer::new(db_path, repo_root)?;
+    let server = VerigraphServer::new(db_path, repo_root.clone())?;
+    let _watcher = watcher::spawn_watcher(repo_root, Arc::clone(&server.conn))
+        .map_err(|e| {
+            eprintln!("[verigraph-watcher] disabled: {e}");
+            e
+        })
+        .ok();
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())

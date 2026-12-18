@@ -38,16 +38,6 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
         CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name);
 
-        -- 3. Dense Embeddings Table (BLOB stores packed f32 little-endian vector)
-        -- For sqlite-vec, you can optionally mirror this in a vec0 virtual table.
-        CREATE TABLE IF NOT EXISTS node_embeddings (
-            node_id         TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
-            model_name      TEXT NOT NULL,      -- e.g. 'bge-small-en-v1.5' or 'nomic-embed-text'
-            dims            INTEGER NOT NULL,   -- e.g. 384 or 768
-            embedding       BLOB NOT NULL,      -- raw f32[] bytes (dims * 4 bytes)
-            content_hash    TEXT NOT NULL       -- hash of (kb_l0_sig + kb_l1_contract) to avoid re-embedding unchanged nodes
-        );
-
         -- 4. Imports, Aliases & Barrel Re-Exports (Tier 1 Scope-Strict Resolver)
         CREATE TABLE IF NOT EXISTS imports (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,

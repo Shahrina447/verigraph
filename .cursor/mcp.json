@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "verigraph": {
+      "args": [
+        "serve",
+        "--db",
+        "/home/abdullah/D_Drive/verigraph/.verigraph/verigraph.db",
+        "--repo",
+        "/home/abdullah/D_Drive/verigraph"
+      ],
+      "command": "/home/abdullah/D_Drive/verigraph/target/debug/verigraph"
+    }
+  }
+}

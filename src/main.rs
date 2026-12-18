@@ -77,6 +77,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Build local embeddings for semantic hybrid search (requires Ollama)
+    #[cfg(feature = "embeddings")]
+    Embeddings {
+        /// Path to the SQLite database
+        #[arg(long, default_value = "verigraph.db")]
+        db: PathBuf,
+        /// Ollama embeddings endpoint
+        #[arg(long, default_value = "http://127.0.0.1:11434/api/embed")]
+        endpoint: String,
+        /// Model name exposed by Ollama
+        #[arg(long, default_value = "nomic-embed-text")]
+        model: String,
+        /// Nodes to embed per HTTP request
+        #[arg(long, default_value_t = 64)]
+        batch: usize,
+    },
+    /// Detect the current repo, build its database, and print MCP client config
+    Init {
+        /// Repository path (defaults to current working directory)
+        #[arg(default_value = ".")]
+        repo: PathBuf,
+        /// Optional SQLite database output path
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Write config directly: "cursor" or "vscode"
+        #[arg(long)]
+        write: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -93,10 +121,106 @@ struct BenchEdge {
     source_tier: String,
 }
 
+fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Result<()> {
+    let repo_abs = fs::canonicalize(&repo)?;
+    let repo_name = repo_abs
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+
+    let db_path = match db {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => std::env::current_dir()?.join(path),
+        None => {
+            let dir = repo_abs.join(".verigraph");
+            fs::create_dir_all(&dir)?;
+            dir.join(format!("{repo_name}.db"))
+        }
+    };
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    println!(
+        "Indexing {} -> {} ...",
+        repo_abs.display(),
+        db_path.display()
+    );
+    let conn = Connection::open(&db_path)?;
+    indexer::init_schema(&conn)?;
+    let stats = indexer::index_repository(&conn, &repo_abs)?;
+    resolver::resolve_edges(&conn)?;
+    slicer::schema::refresh_call_counts(&conn)?;
+    println!(
+        "Done! Indexed: {} | Skipped: {}",
+        stats.indexed, stats.skipped
+    );
+
+    let exe_path = std::env::current_exe()?;
+    let server_entry = serde_json::json!({
+        "command": exe_path,
+        "args": [
+            "serve",
+            "--db", db_path,
+            "--repo", repo_abs
+        ]
+    });
+    let config_json = serde_json::json!({
+        "mcpServers": {
+            "verigraph": server_entry
+        }
+    });
+    let pretty = serde_json::to_string_pretty(&config_json)?;
+
+    match write.as_deref() {
+        Some("cursor") => {
+            let target = repo_abs.join(".cursor/mcp.json");
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, &pretty)?;
+            println!("Wrote Cursor MCP config to {}", target.display());
+        }
+        Some("vscode") => {
+            let target = repo_abs.join(".vscode/mcp.json");
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let vscode_json = serde_json::json!({
+                "servers": {
+                    "verigraph": server_entry
+                }
+            });
+            fs::write(&target, serde_json::to_string_pretty(&vscode_json)?)?;
+            println!("Wrote VS Code MCP config to {}", target.display());
+        }
+        Some(other) => {
+            eprintln!("Unknown --write target '{other}'. Supported: cursor, vscode");
+            println!("\nAdd this to your MCP client config:\n{pretty}");
+        }
+        None => {
+            println!("\nDone! Add this to your MCP client config:\n");
+            println!("{pretty}");
+            println!("\nTip: For Claude Code, run:");
+            println!(
+                "  claude mcp add verigraph -- {} serve --db {} --repo {}",
+                exe_path.display(),
+                db_path.display(),
+                repo_abs.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
         Commands::Index { repo, db } => {
             if let Some(parent) = db.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -167,14 +291,10 @@ fn main() -> Result<()> {
         }
         Commands::Stats { db } => {
             let conn = Connection::open(&db)?;
-            let files: i64 =
-                conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
-            let nodes: i64 =
-                conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
-            let edges: i64 =
-                conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
-            let imports: i64 =
-                conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
+            let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+            let nodes: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            let edges: i64 = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
+            let imports: i64 = conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
             let unresolved: i64 =
                 conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
 
@@ -185,22 +305,19 @@ fn main() -> Result<()> {
             println!("  imports    : {imports}");
             println!("  unresolved : {unresolved}");
 
-            let mut stmt = conn.prepare(
-                "SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY kind",
-            )?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut stmt =
+                conn.prepare("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY kind")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             println!("  edges by kind:");
             for row in rows {
                 let (kind, count) = row?;
                 println!("    {kind:<16}: {count}");
             }
 
-            let mut stmt2 = conn.prepare(
-                "SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind",
-            )?;
-            let rows2 = stmt2
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut stmt2 =
+                conn.prepare("SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind")?;
+            let rows2 =
+                stmt2.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             println!("  nodes by kind:");
             for row in rows2 {
                 let (kind, count) = row?;
@@ -216,7 +333,14 @@ fn main() -> Result<()> {
             let report = verifier::verify_python_file(&conn, &repo, &file)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Commands::Slice { node_id, repo, db, budget, hops, json } => {
+        Commands::Slice {
+            node_id,
+            repo,
+            db,
+            budget,
+            hops,
+            json,
+        } => {
             let conn = Connection::open(&db)?;
             let slice = slicer::slice_context(&conn, &repo, &node_id, budget, hops)?;
             if json {
@@ -224,6 +348,18 @@ fn main() -> Result<()> {
             } else {
                 print!("{}", slice.to_markdown());
             }
+        }
+        #[cfg(feature = "embeddings")]
+        Commands::Embeddings {
+            db,
+            endpoint,
+            model,
+            batch,
+        } => {
+            let conn = Connection::open(&db)?;
+            let count = mcp::hybrid::build_embeddings(&conn, Some(&endpoint), &model, batch)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            println!("Embedded {count} nodes into {}", db.display());
         }
     }
 

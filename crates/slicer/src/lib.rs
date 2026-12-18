@@ -2,8 +2,8 @@ pub mod budget;
 pub mod schema;
 
 use anyhow::Result;
-use budget::{estimate_tokens, ContextSlice, SlicedNode, ZoomLevel};
-use rusqlite::{params, Connection, OptionalExtension};
+use budget::{ContextSlice, SlicedNode, ZoomLevel, estimate_tokens};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -33,12 +33,29 @@ pub fn slice_context(
     budget_tokens: usize,
     max_hops: usize,
 ) -> Result<ContextSlice> {
+    let target_ids = [target_id.to_string()];
+    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops)
+}
+
+pub type SliceBundle = ContextSlice;
+
+/// Build one deduplicated, shared-budget context bundle from multiple target nodes.
+pub fn slice_multi(
+    conn: &Connection,
+    repo_root: &Path,
+    target_ids: &[String],
+    budget_tokens: usize,
+    max_hops: usize,
+) -> Result<SliceBundle> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize, String)> = VecDeque::new();
     let mut candidates: Vec<(RawNode, usize, String)> = Vec::new();
 
-    visited.insert(target_id.to_string());
-    queue.push_back((target_id.to_string(), 0, "target".to_string()));
+    for target_id in target_ids {
+        if visited.insert(target_id.clone()) {
+            queue.push_back((target_id.clone(), 0, "target".to_string()));
+        }
+    }
 
     // BFS over verified graph edges (both outgoing and incoming)
     while let Some((node_id, hop, direction)) = queue.pop_front() {
@@ -52,9 +69,7 @@ pub fn slice_context(
         }
 
         // Outgoing: callees / parents / imports
-        let mut out_stmt = conn.prepare(
-            "SELECT dst_id, kind FROM edges WHERE src_id = ?1",
-        )?;
+        let mut out_stmt = conn.prepare("SELECT dst_id, kind FROM edges WHERE src_id = ?1")?;
         let out_edges: Vec<(String, String)> = out_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -80,7 +95,11 @@ pub fn slice_context(
 
         for (src, kind) in in_edges {
             if visited.insert(src.clone()) {
-                let dir = if kind == "inherits" { "subclass" } else { "caller" };
+                let dir = if kind == "inherits" {
+                    "subclass"
+                } else {
+                    "caller"
+                };
                 queue.push_back((src, hop + 1, dir.to_string()));
             }
         }
@@ -110,7 +129,9 @@ pub fn slice_context(
 
         // Choose zoom level based on hop distance & remaining budget
         let (zoom, content) = if hop == 0 {
-            if let Some(src) = read_byte_slice(repo_root, &raw.file_path, raw.start_byte, raw.end_byte) {
+            if let Some(src) =
+                read_byte_slice(repo_root, &raw.file_path, raw.start_byte, raw.end_byte)
+            {
                 if estimate_tokens(&src) <= remaining {
                     (ZoomLevel::L2, src)
                 } else {
@@ -152,8 +173,10 @@ pub fn slice_context(
         });
     }
 
+    let primary_target = target_ids.first().cloned().unwrap_or_default();
     Ok(ContextSlice {
-        target_id: target_id.to_string(),
+        target_id: primary_target,
+        target_ids: target_ids.to_vec(),
         budget_tokens,
         used_tokens,
         dropped_neighbors,
@@ -202,5 +225,79 @@ fn format_l1(n: &RawNode) -> String {
         n.sig.clone()
     } else {
         format!("{}\n    \"\"\"{}\"\"\"", n.sig, n.contract)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn multi_target_slice_deduplicates_shared_neighbor() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init_db(&conn).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('mod.py', 'hash', 'python', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        for (id, name) in [
+            ("mod.py::first", "first"),
+            ("mod.py::second", "second"),
+            ("mod.py::shared", "shared"),
+        ] {
+            conn.execute(
+                "INSERT INTO nodes (
+                    id, kind, name, qualified_name, file_path,
+                    start_line, end_line, start_byte, end_byte,
+                    kb_l0_sig, kb_l1_contract
+                 ) VALUES (?1, 'func', ?2, ?2, 'mod.py', 1, 2, 0, 0, 'def', '')",
+                params![id, name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edges (
+                src_id, dst_id, kind, call_line, call_expr, confidence, source_tier
+             ) VALUES ('mod.py::first', 'mod.py::shared', 'calls', 1, 'shared()', 1.0, 'ast_scope')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (
+                src_id, dst_id, kind, call_line, call_expr, confidence, source_tier
+             ) VALUES ('mod.py::second', 'mod.py::shared', 'calls', 1, 'shared()', 1.0, 'ast_scope')",
+            [],
+        )
+        .unwrap();
+
+        let bundle = slice_multi(
+            &conn,
+            Path::new("."),
+            &["mod.py::first".to_string(), "mod.py::second".to_string()],
+            1000,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(bundle.target_ids.len(), 2);
+        assert_eq!(
+            bundle
+                .nodes
+                .iter()
+                .filter(|node| node.id == "mod.py::shared")
+                .count(),
+            1
+        );
+        assert!(bundle.nodes.iter().any(|node| node.id == "mod.py::first"));
+        assert!(bundle.nodes.iter().any(|node| node.id == "mod.py::second"));
     }
 }

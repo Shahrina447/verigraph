@@ -26,6 +26,10 @@ verifier = { path = "crates/verifier" }
 mcp = { path = "crates/mcp" }
 tokio.workspace = true
 
+[features]
+default = []
+embeddings = ["mcp/embeddings"]
+exact-tokens = ["slicer/exact-tokens"]
 
 
 [workspace.dependencies]
