@@ -1,1 +1,10 @@
 /target
+
+# SQLite databases and WAL journal files
+*.db
+*.db-shm
+*.db-wal
+
+# Benchmark result artifacts
+results/*.jsonl
+results/*.json
