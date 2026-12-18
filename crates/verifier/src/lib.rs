@@ -1,7 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use tree_sitter::{Node, Parser};

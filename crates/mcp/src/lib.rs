@@ -89,7 +89,6 @@ struct TraceNode {
 pub struct VerigraphServer {
     conn: Arc<Mutex<Connection>>,
     repo_root: PathBuf,
-    db_path: PathBuf,
     tool_router: ToolRouter<Self>,
 }
 
@@ -100,7 +99,6 @@ impl VerigraphServer {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             repo_root,
-            db_path,
             tool_router: Self::tool_router(),
         })
     }
