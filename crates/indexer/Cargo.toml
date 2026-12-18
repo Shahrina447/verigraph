@@ -12,3 +12,4 @@ tree-sitter.workspace = true
 tree-sitter-python.workspace = true
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 slicer = { path = "../slicer" }
+serde.workspace = true

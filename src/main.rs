@@ -31,6 +31,52 @@ enum Commands {
         #[arg(long, default_value = "results/requests_edges.json")]
         out: PathBuf,
     },
+    /// Print node/edge counts from an indexed database
+    Stats {
+        /// Path to the SQLite database
+        #[arg(long, default_value = "verigraph.db")]
+        db: PathBuf,
+    },
+    /// Start the Verigraph MCP server over stdio
+    Serve {
+        /// Path to the SQLite database
+        #[arg(long, default_value = "requests.db")]
+        db: PathBuf,
+        /// Path to the repository root (for L2 byte-span slicing and verification)
+        #[arg(long)]
+        repo: PathBuf,
+    },
+    /// Verify a Python file for syntax errors and broken callers against the graph
+    Verify {
+        /// Relative file path inside the repo (e.g. src/requests/adapters.py)
+        file: String,
+        /// Path to the repository root
+        #[arg(long)]
+        repo: PathBuf,
+        /// Path to the SQLite database
+        #[arg(long, default_value = "requests.db")]
+        db: PathBuf,
+    },
+    /// Slice a token-budgeted subgraph context around a symbol node
+    Slice {
+        /// Node ID (e.g. "src/requests/adapters.py::HTTPAdapter.send")
+        node_id: String,
+        /// Path to the repository root (for L2 source slicing)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Path to the SQLite database
+        #[arg(long, default_value = "verigraph.db")]
+        db: PathBuf,
+        /// Token budget
+        #[arg(long, default_value_t = 1200)]
+        budget: usize,
+        /// Max BFS hop distance
+        #[arg(long, default_value_t = 2)]
+        hops: usize,
+        /// Output JSON instead of Markdown
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -118,6 +164,66 @@ fn main() -> Result<()> {
             let json = serde_json::to_string_pretty(&edges)?;
             fs::write(&out, json)?;
             println!("Exported {} edges -> {}", edges.len(), out.display());
+        }
+        Commands::Stats { db } => {
+            let conn = Connection::open(&db)?;
+            let files: i64 =
+                conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+            let nodes: i64 =
+                conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            let edges: i64 =
+                conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
+            let imports: i64 =
+                conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
+            let unresolved: i64 =
+                conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
+
+            println!("Database: {}", db.display());
+            println!("  files      : {files}");
+            println!("  nodes      : {nodes}");
+            println!("  edges      : {edges}");
+            println!("  imports    : {imports}");
+            println!("  unresolved : {unresolved}");
+
+            let mut stmt = conn.prepare(
+                "SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY kind",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            println!("  edges by kind:");
+            for row in rows {
+                let (kind, count) = row?;
+                println!("    {kind:<16}: {count}");
+            }
+
+            let mut stmt2 = conn.prepare(
+                "SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind",
+            )?;
+            let rows2 = stmt2
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            println!("  nodes by kind:");
+            for row in rows2 {
+                let (kind, count) = row?;
+                println!("    {kind:<16}: {count}");
+            }
+        }
+        Commands::Serve { db, repo } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(mcp::run_stdio(db, repo))?;
+        }
+        Commands::Verify { file, repo, db } => {
+            let conn = Connection::open(&db)?;
+            let report = verifier::verify_python_file(&conn, &repo, &file)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Slice { node_id, repo, db, budget, hops, json } => {
+            let conn = Connection::open(&db)?;
+            let slice = slicer::slice_context(&conn, &repo, &node_id, budget, hops)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&slice)?);
+            } else {
+                print!("{}", slice.to_markdown());
+            }
         }
     }
 

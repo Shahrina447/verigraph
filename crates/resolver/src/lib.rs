@@ -168,7 +168,7 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
 // ---------------------------------------------------------------------------
 fn resolve_call(
     conn: &Connection,
-    src_id: &str,
+    _src_id: &str,
     raw_symbol: &str,
     file_path: &str,
     enclosing_class: Option<&str>,
@@ -180,7 +180,7 @@ fn resolve_call(
     };
 
     // Change 4a — self.method() / cls.method()
-    if (head == "self" || head == "cls") {
+    if head == "self" || head == "cls" {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             // Strip any further chained attribute (e.g. self.foo.bar → try foo first)
             let bare_method = method.split('.').next().unwrap_or(method);
