@@ -3,13 +3,21 @@ pub mod typescript;
 
 pub use slicer::schema::init_db as init_schema;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use ignore::WalkBuilder;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
+
+pub(crate) fn execute_cached<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> rusqlite::Result<usize> {
+    conn.prepare_cached(sql)?.execute(params)
+}
 
 pub struct IndexStats {
     pub indexed: usize,
@@ -125,14 +133,61 @@ fn index_file_inner(
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![rel_path, hash, parser.language(), bytes.len() as i64, now])?;
-
     parser.parse_file(conn, rel_path, &bytes)?;
     Ok(true)
 }
 
 pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStats> {
+    let clean_database: bool = conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM files)
+            AND NOT EXISTS (SELECT 1 FROM nodes)
+            AND NOT EXISTS (SELECT 1 FROM imports)
+            AND NOT EXISTS (SELECT 1 FROM edges)
+            AND NOT EXISTS (SELECT 1 FROM unresolved_refs)
+            AND NOT EXISTS (SELECT 1 FROM kb_fts)",
+        [],
+        |row| row.get(0),
+    )?;
+    if clean_database {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+
+    let result = index_repository_inner(conn, repo_root, clean_database);
+    if clean_database {
+        if let Err(restore_error) = conn.execute_batch("PRAGMA foreign_keys = ON;") {
+            return match result {
+                Err(index_error) => Err(index_error.context(format!(
+                    "also failed to re-enable foreign keys after indexing: {restore_error}"
+                ))),
+                Ok(_) => Err(restore_error.into()),
+            };
+        }
+        let stats = result?;
+        check_foreign_keys(conn)?;
+        return Ok(stats);
+    }
+
+    result
+}
+
+fn index_repository_inner(
+    conn: &Connection,
+    repo_root: &Path,
+    bulk_load: bool,
+) -> Result<IndexStats> {
     let mut stats = IndexStats { indexed: 0, skipped: 0 };
     let tx = conn.unchecked_transaction()?;
+    if bulk_load {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_nodes_file;
+             DROP INDEX IF EXISTS idx_nodes_qname;
+             DROP INDEX IF EXISTS idx_imports_file;
+             DROP INDEX IF EXISTS idx_imports_symbol;
+             DROP INDEX IF EXISTS idx_edges_outbound;
+             DROP INDEX IF EXISTS idx_edges_inbound;
+             DROP INDEX IF EXISTS idx_unresolved_file;",
+        )?;
+    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -157,8 +212,35 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
         }
     }
 
+    if bulk_load {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
+             CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name);
+             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_path);
+             CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name);
+             CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind);
+             CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind);
+             CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path);",
+        )?;
+    }
+
     tx.commit()?;
     Ok(stats)
+}
+
+fn check_foreign_keys(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        return Err(anyhow!(
+            "bulk indexing found a foreign-key violation: table {}, row {:?}, parent {}, constraint {}",
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,6 +277,75 @@ def run():
             )
             .unwrap();
         assert_eq!(raw, "HTTPAdapter.send");
+    }
+
+    #[test]
+    fn duplicate_node_updates_do_not_cascade_unresolved_calls() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py', 'h1', 'python', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        python::parse_python_file(
+            &conn,
+            "a.py",
+            b"def duplicate():\n    first()\ndef duplicate():\n    second()\n",
+        )
+        .unwrap();
+
+        let call_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE src_id = 'a.py::duplicate'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(call_count, 2);
+    }
+
+    #[test]
+    fn clean_repository_bulk_index_restores_foreign_keys_and_indexes() {
+        let root = std::env::temp_dir().join(format!(
+            "verigraph_bulk_index_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.py"), b"def caller():\n    target()\n").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let stats = index_repository(&conn, &root).unwrap();
+
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name LIKE 'idx_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let violation_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(stats.indexed, 1);
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(index_count, 7);
+        assert_eq!(violation_count, 0);
     }
 
     #[test]

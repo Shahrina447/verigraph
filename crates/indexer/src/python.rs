@@ -21,14 +21,23 @@ pub fn parse_python_file(
     let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
 
     // Insert root file node
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO nodes (
+    crate::execute_cached(
+        conn,
+        "INSERT INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')",
-    )?
-    .execute(params![
+        ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            qualified_name = excluded.qualified_name,
+            file_path = excluded.file_path,
+            end_line = excluded.end_line,
+            end_byte = excluded.end_byte,
+            inbound_count = 0,
+            outbound_count = 0,
+            kb_l0_sig = excluded.kb_l0_sig",
+        params![
             file_node_id,
             file_path.rsplit('/').next().unwrap_or(file_path),
             file_path,
@@ -36,7 +45,8 @@ pub fn parse_python_file(
             total_lines,
             source.len() as i64,
             format!("module {file_path}"),
-        ])?;
+        ],
+    )?;
 
     // scope_stack  — node IDs:        "file::path", "path::Class", "path::Class.method"
     // qname_stack  — dotted names:    "src.mod", "src.mod.Class", "src.mod.Class.method"
@@ -201,12 +211,13 @@ fn walk_node(
                 } else {
                     (part, None)
                 };
-                conn.prepare_cached(
+                crate::execute_cached(
+                    conn,
                     "INSERT INTO imports
                      (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                      VALUES (?1, ?2, NULL, ?3, 0, 0, ?4)",
-                )?
-                .execute(params![file_path, module_path, alias, line])?;
+                    params![file_path, module_path, alias, line],
+                )?;
             }
         }
 
@@ -227,26 +238,28 @@ fn walk_node(
                         continue;
                     }
                     if item == "*" {
-                        conn.prepare_cached(
+                        crate::execute_cached(
+                            conn,
                             "INSERT INTO imports
                              (file_path, module_path, symbol_name, alias,
                               is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, NULL, NULL, 1, ?3, ?4)",
-                        )?
-                        .execute(params![file_path, module_path, is_reexport, line])?;
+                            params![file_path, module_path, is_reexport, line],
+                        )?;
                     } else {
                         let (sym, alias) = if let Some((s, a)) = item.split_once(" as ") {
                             (s.trim(), Some(a.trim()))
                         } else {
                             (item, None)
                         };
-                        conn.prepare_cached(
+                        crate::execute_cached(
+                            conn,
                             "INSERT INTO imports
                              (file_path, module_path, symbol_name, alias,
                               is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-                        )?
-                        .execute(params![file_path, module_path, sym, alias, is_reexport, line])?;
+                            params![file_path, module_path, sym, alias, is_reexport, line],
+                        )?;
                     }
                 }
             }
@@ -297,12 +310,13 @@ fn walk_node(
                         .rev()
                         .find_map(|c| c.as_deref());
 
-                    conn.prepare_cached(
+                    crate::execute_cached(
+                        conn,
                         "INSERT INTO unresolved_refs
                          (src_id, raw_symbol, kind, file_path, line, enclosing_class)
                          VALUES (?1, ?2, 'calls', ?3, ?4, ?5)",
-                    )?
-                    .execute(params![src_id, raw_symbol, file_path, line, enclosing_class])?;
+                        params![src_id, raw_symbol, file_path, line, enclosing_class],
+                    )?;
                 }
             }
         }
@@ -353,12 +367,13 @@ fn extract_base_classes(
             if base_text.is_empty() || base_text == "object" {
                 continue;
             }
-            conn.prepare_cached(
+            crate::execute_cached(
+                conn,
                 "INSERT INTO unresolved_refs
                  (src_id, raw_symbol, kind, file_path, line, enclosing_class)
                  VALUES (?1, ?2, 'inherits', ?3, ?4, NULL)",
-            )?
-            .execute(params![class_id, base_text, file_path, line])?;
+                params![class_id, base_text, file_path, line],
+            )?;
         }
     }
     Ok(())
@@ -382,25 +397,40 @@ fn insert_node(
     sig: &str,
     doc: &str,
 ) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO nodes (
+    crate::execute_cached(
+        conn,
+        "INSERT INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?
-    .execute(params![
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            name = excluded.name,
+            qualified_name = excluded.qualified_name,
+            file_path = excluded.file_path,
+            start_line = excluded.start_line,
+            end_line = excluded.end_line,
+            start_byte = excluded.start_byte,
+            end_byte = excluded.end_byte,
+            inbound_count = 0,
+            outbound_count = 0,
+            kb_l0_sig = excluded.kb_l0_sig,
+            kb_l1_contract = excluded.kb_l1_contract",
+        params![
             id, kind, name, qname, file_path,
             start_line, end_line,
             node.start_byte() as i64,
             node.end_byte() as i64,
             sig, doc,
-        ])?;
-    conn.prepare_cached(
+        ],
+    )?;
+    crate::execute_cached(
+        conn,
         "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![id, name, qname, sig, doc])?;
+        params![id, name, qname, sig, doc],
+    )?;
     Ok(())
 }
 

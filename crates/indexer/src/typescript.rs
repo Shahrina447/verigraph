@@ -26,11 +26,20 @@ pub fn parse_typescript_file(
     let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
 
     conn.prepare_cached(
-        "INSERT OR REPLACE INTO nodes (
+        "INSERT INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')",
+        ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            qualified_name = excluded.qualified_name,
+            file_path = excluded.file_path,
+            end_line = excluded.end_line,
+            end_byte = excluded.end_byte,
+            inbound_count = 0,
+            outbound_count = 0,
+            kb_l0_sig = excluded.kb_l0_sig",
     )?
     .execute(params![
             file_node_id,
@@ -618,11 +627,24 @@ fn insert_node(
     doc: &str,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT OR REPLACE INTO nodes (
+        "INSERT INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            name = excluded.name,
+            qualified_name = excluded.qualified_name,
+            file_path = excluded.file_path,
+            start_line = excluded.start_line,
+            end_line = excluded.end_line,
+            start_byte = excluded.start_byte,
+            end_byte = excluded.end_byte,
+            inbound_count = 0,
+            outbound_count = 0,
+            kb_l0_sig = excluded.kb_l0_sig,
+            kb_l1_contract = excluded.kb_l1_contract",
     )?
     .execute(params![
             id, kind, name, qname, file_path,
