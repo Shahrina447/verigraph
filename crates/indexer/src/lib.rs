@@ -308,6 +308,35 @@ def run():
     }
 
     #[test]
+    fn duplicate_typescript_node_updates_do_not_cascade_unresolved_calls() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.ts', 'h1', 'typescript', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        typescript::parse_typescript_file(
+            &conn,
+            "a.ts",
+            b"function duplicate() { first(); }\nfunction duplicate() { second(); }\n",
+            false,
+        )
+        .unwrap();
+
+        let call_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE src_id = 'a.ts::duplicate'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(call_count, 2);
+    }
+
+    #[test]
     fn clean_repository_bulk_index_restores_foreign_keys_and_indexes() {
         let root = std::env::temp_dir().join(format!(
             "verigraph_bulk_index_{}_{}",
