@@ -17,7 +17,13 @@ slicer = { path = "../slicer" }
 verifier = { path = "../verifier" }
 notify = "9.0.0"
 ureq = { version = "3", features = ["json"], optional = true }
+fastembed = { version = "8.0.0", default-features = false, features = [
+    "hf-hub-native-tls",
+    "ort-download-binaries-native-tls",
+    "onig",
+], optional = true }
 
 [features]
 default = []
 embeddings = ["dep:ureq"]
+fastembed = ["dep:fastembed"]

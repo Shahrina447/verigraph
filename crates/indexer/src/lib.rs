@@ -59,6 +59,12 @@ pub fn index_file(
         "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
         params![rel_path],
     )?;
+    // kb_fts rows have no FK to nodes, so they must be cleared explicitly or
+    // re-indexed files leave duplicate/stale FTS entries behind.
+    conn.execute(
+        "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+        params![rel_path],
+    )?;
     conn.execute("DELETE FROM files WHERE file_path = ?1", params![rel_path])?;
     conn.execute(
         "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)

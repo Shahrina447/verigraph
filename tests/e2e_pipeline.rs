@@ -1,0 +1,110 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::Connection;
+
+fn temp_repo(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("verigraph_e2e_{label}_{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn e2e_index_resolve_fts_and_verify() {
+    let repo = temp_repo("pipeline");
+    let db_path = repo.join("test.db");
+
+    // Create synthetic Python package
+    fs::create_dir_all(repo.join("pkg/sub")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("pkg/sub/__init__.py"), "").unwrap();
+
+    fs::write(
+        repo.join("pkg/shared.py"),
+        "def helper():\n    return 42\n\nclass Greeter:\n    def hello(self):\n        return helper()\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("pkg/sub/caller.py"),
+        "from ..shared import helper, Greeter\n\ndef run():\n    Greeter.hello()\n    return helper()\n",
+    )
+    .unwrap();
+
+    // 1. Open DB, init schema, index + resolve
+    let conn = Connection::open(&db_path).unwrap();
+    slicer::schema::init_db(&conn).unwrap();
+
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges(&conn).unwrap();
+    slicer::schema::refresh_call_counts(&conn).unwrap();
+
+    // 2. Assert relative import call edge exists
+    let calls: Vec<(String, String)> = conn
+        .prepare("SELECT src_id, dst_id FROM edges WHERE kind = 'calls'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    assert!(
+        calls.iter().any(|(s, d)| s.contains("caller.py::run") && d.contains("shared.py::helper")),
+        "expected relative-import call edge run -> helper, got: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(s, d)| s.contains("caller.py::run") && d.contains("shared.py::Greeter.hello")),
+        "expected imported class-method call edge run -> Greeter.hello, got: {calls:?}"
+    );
+
+    // 3. Verify broken-caller detection catches removed symbol BEFORE re-indexing
+    fs::write(
+        repo.join("pkg/shared.py"),
+        "def helper_v2():\n    return 99\n\nclass Greeter:\n    def hello(self):\n        return helper_v2()\n",
+    )
+    .unwrap();
+
+    let report = verifier::verify_python_file(&conn, &repo, "pkg/shared.py").unwrap();
+    assert!(
+        !report.passed || !report.broken_callers.is_empty() || !report.removed_symbols.is_empty(),
+        "expected verifier to flag removed helper() referenced by caller.py"
+    );
+
+    // 4. Re-index and verify FTS has no stale row for 'helper'
+    indexer::index_repository(&conn, &repo).unwrap();
+    // NOTE: a bare MATCH 'helper' also matches the surviving helper_v2 node
+    // (the FTS tokenizer splits helper_v2 into helper + v2), so assert on the
+    // exact node_id of the removed symbol instead.
+    let stale_fts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kb_fts WHERE node_id = 'pkg/shared.py::helper'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    assert_eq!(stale_fts, 0, "expected 0 stale kb_fts rows for deleted 'helper'");
+
+    // Stronger invariant: exactly one kb_fts row per indexed non-file node,
+    // i.e. re-indexing leaves no duplicates and no orphans.
+    let (fts_rows, symbol_nodes): (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM kb_fts),
+                    (SELECT COUNT(*) FROM nodes WHERE kind != 'file')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        fts_rows, symbol_nodes,
+        "kb_fts row count should match indexed symbol node count"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

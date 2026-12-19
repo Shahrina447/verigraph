@@ -1,9 +1,17 @@
 use rusqlite::{Connection, params};
+#[cfg(feature = "embeddings")]
 use serde::Serialize;
 
+#[cfg(feature = "embeddings")]
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434/api/embed";
 const RRF_K: f32 = 60.0;
 
+/// Model key stored in `node_embeddings.model` for the in-process backend.
+/// Matches `EmbeddingModel::BGESmallENV15Q`'s Display output.
+#[cfg(feature = "fastembed")]
+pub const FASTEMBED_MODEL: &str = "BGESmallENV15Q";
+
+#[cfg(feature = "embeddings")]
 #[derive(Serialize)]
 struct OllamaEmbedRequest<'a> {
     model: &'a str,
@@ -269,6 +277,141 @@ pub fn build_embeddings(
             store_embedding(conn, &node.0, model, vec).map_err(|e| e.to_string())?;
             total += 1;
         }
+    }
+
+    Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// fastembed backend — in-process ONNX inference, no Ollama HTTP server needed.
+// The 384-dim quantized BGESmallENV15Q model runs in minutes on a laptop CPU.
+// ---------------------------------------------------------------------------
+
+/// Lazily initialized, process-wide model handle. Loading the ONNX session is
+/// expensive, so build paths and query paths (verigraph_search_symbol) all
+/// share this one instance.
+#[cfg(feature = "fastembed")]
+fn fastembed_model() -> Result<&'static std::sync::Mutex<fastembed::TextEmbedding>, String> {
+    use std::sync::{Mutex, OnceLock};
+
+    static MODEL: OnceLock<Result<Mutex<fastembed::TextEmbedding>, String>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            let options = fastembed::TextInitOptions::new(
+                fastembed::EmbeddingModel::BGESmallENV15Q,
+            )
+            .with_show_download_progress(true);
+            fastembed::TextEmbedding::try_new(options)
+                .map(Mutex::new)
+                .map_err(|e| format!("fastembed init failed: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// Embed a batch of texts with the cached local model.
+#[cfg(feature = "fastembed")]
+pub fn embed_with_fastembed<S>(texts: Vec<S>) -> Result<Vec<Vec<f32>>, String>
+where
+    S: AsRef<str> + Send + Sync,
+{
+    let model = fastembed_model()?;
+    let mut guard = model
+        .lock()
+        .map_err(|_| "fastembed model lock poisoned".to_string())?;
+    guard
+        .embed(texts, None)
+        .map_err(|e| format!("fastembed inference failed: {e}"))
+}
+
+/// Embed a single query string for hybrid search reranking.
+#[cfg(feature = "fastembed")]
+pub fn embed_query_fastembed(query: &str) -> Result<Vec<f32>, String> {
+    embed_with_fastembed(vec![query])?
+        .pop()
+        .ok_or_else(|| "fastembed returned no query vector".to_string())
+}
+
+/// Build local embeddings for all func/class nodes not yet embedded under
+/// `FASTEMBED_MODEL`. Resumable: already-embedded nodes are skipped, and each
+/// batch commits in a single transaction so an interrupted run loses at most
+/// one batch of work.
+#[cfg(feature = "fastembed")]
+pub fn build_embeddings_fastembed(
+    conn: &Connection,
+    batch_size: usize,
+    skip_tests: bool,
+) -> Result<usize, String> {
+    ensure_schema(conn).map_err(|e| e.to_string())?;
+
+    let test_filter = if skip_tests {
+        // 1: true — parameterised flag for the NOT LIKE guards below.
+        "AND n.file_path NOT LIKE '%tests/%'
+         AND n.file_path NOT LIKE '%test\\_%' ESCAPE '\\'"
+    } else {
+        ""
+    };
+
+    let sql = format!(
+        "SELECT n.id, n.kind, n.qualified_name,
+                COALESCE(n.kb_l0_sig, ''), COALESCE(n.kb_l1_contract, '')
+         FROM nodes n
+         WHERE n.kind IN ('func', 'class')
+           {test_filter}
+           AND NOT EXISTS (
+               SELECT 1 FROM node_embeddings e
+               WHERE e.node_id = n.id AND e.model = ?1
+           )
+         ORDER BY n.id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let pending: Vec<(String, String)> = stmt
+        .query_map([FASTEMBED_MODEL], |r| {
+            let id: String = r.get(0)?;
+            let kind: String = r.get(1)?;
+            let qname: String = r.get(2)?;
+            let sig: String = r.get(3)?;
+            let doc: String = r.get(4)?;
+            // Keep node text compact: signature plus at most 256 chars of the
+            // docstring contract, mirroring the Ollama backend's node text.
+            let doc_short: String = doc.chars().take(256).collect();
+            Ok((
+                id,
+                format!("{kind} {qname}\n{sig}\n{doc_short}").trim().to_string(),
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let batch_size = batch_size.max(1);
+    let mut total = 0usize;
+    for chunk in pending.chunks(batch_size) {
+        let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
+        let vectors = embed_with_fastembed(texts)?;
+        if vectors.len() != chunk.len() {
+            return Err(format!(
+                "fastembed returned {} vectors for {} nodes",
+                vectors.len(),
+                chunk.len()
+            ));
+        }
+
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e: rusqlite::Error| e.to_string())?;
+        for ((node_id, _), vector) in chunk.iter().zip(vectors.iter()) {
+            store_embedding(&tx, node_id, FASTEMBED_MODEL, vector)
+                .map_err(|e: rusqlite::Error| e.to_string())?;
+        }
+        tx.commit().map_err(|e: rusqlite::Error| e.to_string())?;
+
+        total += chunk.len();
+        eprintln!("[fastembed] embedded {total}/{}", pending.len());
     }
 
     Ok(total)

@@ -14,8 +14,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-REPO = Path.home() / "codegraph-bench/repos/requests"
-DB   = Path("requests.db")
+REPO = Path("../requests")
+DB   = Path("../requests/.verigraph/requests.db")
 BUDGET = 1200
 
 def est_tokens(text: str) -> int:

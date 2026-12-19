@@ -297,23 +297,69 @@ fn find_imported_target(
     head: &str,
     attr: Option<&str>,
 ) -> Result<Option<String>> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
+    // Collect every import row this head can denote: a bound alias
+    // (`from m import C as Alias`), an imported symbol (`from m import C`),
+    // or a plain module import (`import m`). Rows are tried in turn instead
+    // of trusting a single LIMIT 1 match.
+    let rows: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
             "SELECT module_path, symbol_name FROM imports
              WHERE file_path = ?1
-               AND (alias = ?2 OR symbol_name = ?2 OR module_path = ?2)
-             LIMIT 1",
-            params![file_path, head],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-
-    let Some((module_path, imported_sym)) = row else {
-        return Ok(None);
+               AND (alias = ?2 OR symbol_name = ?2 OR module_path = ?2)",
+        )?;
+        let mapped = stmt.query_map(params![file_path, head], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let target_sym = attr.or(imported_sym.as_deref());
-    resolve_module_symbol(conn, file_path, &module_path, target_sym, 0)
+    for (module_path, imported_sym) in rows {
+        match attr {
+            // Qualified reference head.attr():
+            // - an imported class called as a method owner (Cls.method)
+            // - an alias-bound class (Alias.method -> Cls.method)
+            // - a module-qualified symbol (module.symbol)
+            Some(attr) => {
+                let mut candidates: Vec<String> = vec![attr.to_string()];
+                if let Some(sym) = imported_sym.as_deref() {
+                    let qualified = format!("{sym}.{attr}");
+                    if !candidates.contains(&qualified) {
+                        candidates.insert(0, qualified);
+                    }
+                }
+                for candidate in &candidates {
+                    if let Some(id) = resolve_module_symbol(
+                        conn,
+                        file_path,
+                        &module_path,
+                        Some(candidate),
+                        0,
+                    )? {
+                        return Ok(Some(id));
+                    }
+                }
+            }
+            // Bare reference head(): resolve to the imported symbol's node,
+            // or to the module file node for a plain `import module` row.
+            None => {
+                if let Some(sym) = imported_sym.as_deref() {
+                    if let Some(id) =
+                        resolve_module_symbol(conn, file_path, &module_path, Some(sym), 0)?
+                    {
+                        return Ok(Some(id));
+                    }
+                } else if module_path == head {
+                    if let Some(id) =
+                        resolve_module_symbol(conn, file_path, &module_path, None, 0)?
+                    {
+                        return Ok(Some(id));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn resolve_module_symbol(
@@ -328,10 +374,24 @@ fn resolve_module_symbol(
     }
 
     let rel_base = if module_path.starts_with('.') {
-        let dir = current_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        // Relative import: every leading dot beyond the first pops one parent
+        // directory (from .x -> dir/x, from ..x -> parent_of_dir/x, ...).
+        let leading_dots = module_path.chars().take_while(|c| *c == '.').count();
         let stripped = module_path.trim_start_matches('.');
+        let mut dir = current_file
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        for _ in 1..leading_dots {
+            dir = dir
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+        }
         if stripped.is_empty() {
-            dir.to_string()
+            dir
+        } else if dir.is_empty() {
+            stripped.replace('.', "/")
         } else {
             format!("{dir}/{}", stripped.replace('.', "/"))
         }

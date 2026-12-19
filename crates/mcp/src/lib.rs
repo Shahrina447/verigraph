@@ -1,4 +1,4 @@
-#[cfg(feature = "embeddings")]
+#[cfg(any(feature = "embeddings", feature = "fastembed"))]
 pub mod hybrid;
 mod watcher;
 
@@ -52,7 +52,9 @@ pub struct SearchParams {
     /// Ollama embeddings endpoint
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Embedding model name exposed by Ollama
+    /// Embedding model name (e.g. "nomic-embed-text" for Ollama, "BGESmallENV15Q"
+    /// for the local fastembed backend). Defaults to whichever model already has
+    /// vectors stored in the database.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -298,50 +300,99 @@ impl VerigraphServer {
             fts_hits.clone()
         };
 
-        #[cfg(feature = "embeddings")]
+        #[cfg(any(feature = "embeddings", feature = "fastembed"))]
         if params.hybrid == Some(true) {
-            let has_embeddings: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_embeddings')
-                 AND EXISTS(SELECT 1 FROM node_embeddings LIMIT 1)",
-                [],
-                |r| r.get(0),
-            ).unwrap_or(false);
+            // Which embedding models already have vectors in this database?
+            let available_models: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT model FROM node_embeddings")
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
 
-            if has_embeddings {
-                let model = params.model.as_deref().unwrap_or("nomic-embed-text");
-                let query = [params.query.as_str()];
-                if let Ok(mut vectors) =
-                    hybrid::fetch_embeddings(params.endpoint.as_deref(), model, &query)
-                {
-                    if let Some(query_vec) = vectors.pop() {
-                        if let Ok(vec_ids) =
-                            hybrid::vector_top_k_for_model(&conn, &query_vec, 25, model)
+            if !available_models.is_empty() {
+                // Model precedence: explicit request > local fastembed rows >
+                // Ollama rows > anything else already embedded.
+                let mut candidates: Vec<String> = Vec::new();
+                #[cfg(feature = "fastembed")]
+                candidates.push(hybrid::FASTEMBED_MODEL.to_string());
+                candidates.push("nomic-embed-text".to_string());
+                candidates.extend(available_models.iter().cloned());
+                let model_name: String = params
+                    .model
+                    .clone()
+                    .filter(|m| available_models.contains(m))
+                    .or_else(|| {
+                        candidates
+                            .into_iter()
+                            .find(|candidate| available_models.contains(candidate))
+                    })
+                    .unwrap_or_else(|| "nomic-embed-text".to_string());
+
+                let mut query_vec: Option<Vec<f32>> = None;
+
+                #[cfg(feature = "fastembed")]
+                if query_vec.is_none() && model_name == hybrid::FASTEMBED_MODEL {
+                    match hybrid::embed_query_fastembed(&params.query) {
+                        Ok(vector) => query_vec = Some(vector),
+                        Err(error) => {
+                            eprintln!("[verigraph] fastembed query failed: {error}");
+                        }
+                    }
+                }
+
+                #[cfg(feature = "embeddings")]
+                if query_vec.is_none() {
+                    let skip_local_model = {
+                        #[cfg(feature = "fastembed")]
                         {
-                            let fts_ids: Vec<String> =
-                                fts_hits.iter().map(|hit| hit.node_id.clone()).collect();
-                            let ranked = hybrid::rrf_fuse(&fts_ids, &vec_ids, params.limit);
-                            let mut fused = Vec::with_capacity(ranked.len());
-                            for (node_id, _) in ranked {
-                                if let Ok(hit) = conn.query_row(
-                                    "SELECT id, kind, qualified_name, file_path, start_line
-                                     FROM nodes WHERE id = ?1",
-                                    params![node_id],
-                                    |r| {
-                                        Ok(SearchHit {
-                                            node_id: r.get(0)?,
-                                            kind: r.get(1)?,
-                                            qualified_name: r.get(2)?,
-                                            file_path: r.get(3)?,
-                                            start_line: r.get(4)?,
-                                        })
-                                    },
-                                ) {
-                                    fused.push(hit);
-                                }
+                            model_name == hybrid::FASTEMBED_MODEL
+                        }
+                        #[cfg(not(feature = "fastembed"))]
+                        {
+                            false
+                        }
+                    };
+                    if !skip_local_model {
+                        query_vec = ollama_query_vector(
+                            params.endpoint.as_deref(),
+                            &model_name,
+                            &params.query,
+                        );
+                    }
+                }
+
+                if let Some(query_vector) = query_vec {
+                    if let Ok(vec_ids) =
+                        hybrid::vector_top_k_for_model(&conn, &query_vector, 25, &model_name)
+                    {
+                        let fts_ids: Vec<String> =
+                            fts_hits.iter().map(|hit| hit.node_id.clone()).collect();
+                        let ranked = hybrid::rrf_fuse(&fts_ids, &vec_ids, params.limit);
+                        let mut fused = Vec::with_capacity(ranked.len());
+                        for (node_id, _) in ranked {
+                            if let Ok(hit) = conn.query_row(
+                                "SELECT id, kind, qualified_name, file_path, start_line
+                                 FROM nodes WHERE id = ?1",
+                                params![node_id],
+                                |r| {
+                                    Ok(SearchHit {
+                                        node_id: r.get(0)?,
+                                        kind: r.get(1)?,
+                                        qualified_name: r.get(2)?,
+                                        file_path: r.get(3)?,
+                                        start_line: r.get(4)?,
+                                    })
+                                },
+                            ) {
+                                fused.push(hit);
                             }
-                            if !fused.is_empty() {
-                                hits = fused;
-                            }
+                        }
+                        if !fused.is_empty() {
+                            hits = fused;
                         }
                     }
                 }
@@ -589,6 +640,21 @@ impl VerigraphServer {
 // ---------------------------------------------------------------------------
 // BFS helper for caller/callee tracing
 // ---------------------------------------------------------------------------
+#[cfg(feature = "embeddings")]
+fn ollama_query_vector(
+    endpoint: Option<&str>,
+    model: &str,
+    query: &str,
+) -> Option<Vec<f32>> {
+    match hybrid::fetch_embeddings(endpoint, model, &[query]) {
+        Ok(mut vectors) => vectors.pop(),
+        Err(error) => {
+            eprintln!("[verigraph] embedding query failed: {error}");
+            None
+        }
+    }
+}
+
 fn trace_direction(
     conn: &Connection,
     start_id: &str,

@@ -1,5 +1,8 @@
 /target
 
+# fastembed ONNX model cache
+/.fastembed_cache/
+
 # SQLite databases and WAL journal files
 *.db
 *.db-shm

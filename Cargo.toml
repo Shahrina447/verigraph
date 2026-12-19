@@ -29,6 +29,7 @@ tokio.workspace = true
 [features]
 default = []
 embeddings = ["mcp/embeddings"]
+fastembed = ["mcp/fastembed"]
 exact-tokens = ["slicer/exact-tokens"]
 
 

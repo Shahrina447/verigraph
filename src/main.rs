@@ -77,21 +77,31 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Build local embeddings for semantic hybrid search (requires Ollama)
-    #[cfg(feature = "embeddings")]
+    /// Build local embeddings for semantic hybrid search.
+    /// backend "fastembed" runs a quantized 384-dim ONNX model in-process;
+    /// backend "ollama" calls a local Ollama /api/embed HTTP endpoint.
+    #[cfg(any(feature = "embeddings", feature = "fastembed"))]
     Embeddings {
         /// Path to the SQLite database
         #[arg(long, default_value = "verigraph.db")]
         db: PathBuf,
-        /// Ollama embeddings endpoint
+        /// Embedding backend: "fastembed" or "ollama"
+        #[arg(long)]
+        backend: Option<String>,
+        /// Ollama embeddings endpoint (ollama backend only)
+        #[cfg(feature = "embeddings")]
         #[arg(long, default_value = "http://127.0.0.1:11434/api/embed")]
         endpoint: String,
-        /// Model name exposed by Ollama
+        /// Embedding model name (ollama backend only)
+        #[cfg(feature = "embeddings")]
         #[arg(long, default_value = "nomic-embed-text")]
         model: String,
-        /// Nodes to embed per HTTP request
+        /// Nodes to embed per batch
         #[arg(long, default_value_t = 64)]
         batch: usize,
+        /// Also embed nodes in tests/ and test_* files (fastembed backend only)
+        #[arg(long, default_value_t = false)]
+        include_tests: bool,
     },
     /// Detect the current repo, build its database, and print MCP client config
     Init {
@@ -349,17 +359,64 @@ fn main() -> Result<()> {
                 print!("{}", slice.to_markdown());
             }
         }
-        #[cfg(feature = "embeddings")]
+        #[cfg(any(feature = "embeddings", feature = "fastembed"))]
+        #[allow(unused_variables)]
         Commands::Embeddings {
             db,
+            backend,
+            #[cfg(feature = "embeddings")]
             endpoint,
+            #[cfg(feature = "embeddings")]
             model,
             batch,
+            include_tests,
         } => {
             let conn = Connection::open(&db)?;
-            let count = mcp::hybrid::build_embeddings(&conn, Some(&endpoint), &model, batch)
-                .map_err(|error| anyhow::anyhow!(error))?;
-            println!("Embedded {count} nodes into {}", db.display());
+            let default_backend = if cfg!(feature = "fastembed") {
+                "fastembed"
+            } else {
+                "ollama"
+            };
+            match backend.as_deref().unwrap_or(default_backend) {
+                "fastembed" => {
+                    #[cfg(feature = "fastembed")]
+                    {
+                        let count = mcp::hybrid::build_embeddings_fastembed(
+                            &conn,
+                            batch,
+                            !include_tests,
+                        )
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                        println!("Embedded {count} nodes into {}", db.display());
+                    }
+                    #[cfg(not(feature = "fastembed"))]
+                    {
+                        anyhow::bail!(
+                            "fastembed backend requires rebuilding with --features fastembed"
+                        );
+                    }
+                }
+                "ollama" => {
+                    #[cfg(feature = "embeddings")]
+                    {
+                        let count = mcp::hybrid::build_embeddings(
+                            &conn,
+                            Some(&endpoint),
+                            &model,
+                            batch,
+                        )
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                        println!("Embedded {count} nodes into {}", db.display());
+                    }
+                    #[cfg(not(feature = "embeddings"))]
+                    {
+                        anyhow::bail!(
+                            "ollama backend requires rebuilding with --features embeddings"
+                        );
+                    }
+                }
+                other => anyhow::bail!("unknown backend '{other}' (expected ollama or fastembed)"),
+            }
         }
     }
 

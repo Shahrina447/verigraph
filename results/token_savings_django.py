@@ -12,8 +12,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-REPO   = Path.home() / "codegraph-bench/repos/django"
-DB     = Path("django.db")
+REPO   = Path("../django")
+DB     = Path("../django/.verigraph/django.db")
 BUDGET = 1200
 
 def est_tokens(text: str) -> int:
