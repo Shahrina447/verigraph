@@ -21,6 +21,9 @@ enum Commands {
         /// Path to the output SQLite database
         #[arg(long, default_value = "verigraph.db")]
         db: PathBuf,
+        /// Optional SCIP index file (.scip) for Tier 2 fallback resolution
+        #[arg(long)]
+        scip: Option<PathBuf>,
     },
     /// Export resolved edges to canonical JSON for PipesHub B1 evaluation
     ExportBench {
@@ -45,6 +48,12 @@ enum Commands {
         /// Path to the repository root (for L2 byte-span slicing and verification)
         #[arg(long)]
         repo: PathBuf,
+        /// Optional SCIP index file (.scip) for Tier 2 fallback resolution on startup
+        #[arg(long)]
+        scip: Option<PathBuf>,
+        /// Watch --repo for .py, .ts, and .tsx changes and incrementally re-index
+        #[arg(long)]
+        watch: bool,
     },
     /// Verify a Python file for syntax errors and broken callers against the graph
     Verify {
@@ -161,7 +170,7 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     let conn = Connection::open(&db_path)?;
     indexer::init_schema(&conn)?;
     let stats = indexer::index_repository(&conn, &repo_abs)?;
-    resolver::resolve_edges(&conn)?;
+    resolver::resolve_edges_with_repo(&conn, Some(&repo_abs))?;
     slicer::schema::refresh_call_counts(&conn)?;
     println!(
         "Done! Indexed: {} | Skipped: {}",
@@ -231,7 +240,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
-        Commands::Index { repo, db } => {
+        Commands::Index { repo, db, scip } => {
             if let Some(parent) = db.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -250,8 +259,8 @@ fn main() -> Result<()> {
                 db.display()
             );
 
-            // Pass 2: Scope-strict edge resolution (no global name guessing)
-            let r_stats = resolver::resolve_edges(&conn)?;
+            // Pass 1b: Scope-strict edge resolution (no global name guessing)
+            let r_stats = resolver::resolve_edges_with_repo(&conn, Some(&repo))?;
             println!(
                 "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {}",
                 r_stats.resolved_calls,
@@ -259,6 +268,18 @@ fn main() -> Result<()> {
                 r_stats.resolved_inherits,
                 r_stats.dropped_external_or_ambiguous
             );
+
+            // Pass 2 (optional): Hybrid SCIP fallback for remaining unresolved_refs
+            if let Some(scip_path) = scip {
+                let s_stats = resolver::resolve_with_scip(&conn, &scip_path)?;
+                println!(
+                    "SCIP fallback: defs={} | calls={} | imports={} | inherits={}",
+                    s_stats.scip_definitions,
+                    s_stats.scip_resolved_calls,
+                    s_stats.scip_resolved_imports,
+                    s_stats.scip_resolved_inherits
+                );
+            }
         }
         Commands::ExportBench { db, out } => {
             let conn = Connection::open(&db)?;
@@ -334,9 +355,19 @@ fn main() -> Result<()> {
                 println!("    {kind:<16}: {count}");
             }
         }
-        Commands::Serve { db, repo } => {
+        Commands::Serve { db, repo, scip, watch } => {
+            if let Some(scip_path) = scip {
+                let conn = Connection::open(&db)?;
+                let s_stats = resolver::resolve_with_scip(&conn, &scip_path)?;
+                eprintln!(
+                    "[verigraph] SCIP fallback: calls={} | imports={} | inherits={}",
+                    s_stats.scip_resolved_calls,
+                    s_stats.scip_resolved_imports,
+                    s_stats.scip_resolved_inherits
+                );
+            }
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(mcp::run_stdio(db, repo))?;
+            rt.block_on(mcp::run_stdio(db, repo, watch))?;
         }
         Commands::Verify { file, repo, db } => {
             let conn = Connection::open(&db)?;

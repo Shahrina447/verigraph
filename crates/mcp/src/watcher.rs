@@ -11,8 +11,9 @@ use rusqlite::Connection;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 
-fn is_watchable_python_file(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()) != Some("py") {
+fn is_watchable_file(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    if !matches!(ext, Some("py" | "ts" | "tsx")) {
         return false;
     }
     let s = path.to_string_lossy();
@@ -62,7 +63,7 @@ pub fn spawn_watcher(
                             continue;
                         }
                         for path in event.paths {
-                            if is_watchable_python_file(&path) {
+                            if is_watchable_file(&path) {
                                 pending.insert(path);
                                 last_event = Some(Instant::now());
                             }

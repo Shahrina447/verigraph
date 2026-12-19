@@ -10,7 +10,7 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -727,40 +727,17 @@ pub(crate) fn reindex_single_file(
     repo_root: &Path,
     rel_path: &str,
 ) -> Result<bool> {
-    let full_path = repo_root.join(rel_path);
-    let bytes = std::fs::read(&full_path)
-        .map_err(|e| anyhow::anyhow!("read file {}: {e}", full_path.display()))?;
-    let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
-
-    let existing_hash: Option<String> = conn
-        .query_row(
-            "SELECT content_hash FROM files WHERE file_path = ?1",
-            params![rel_path],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    if existing_hash.as_deref() == Some(&hash) {
-        return Ok(false);
-    }
-
-    clear_file_records(conn, rel_path)?;
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
 
-    conn.execute(
-        "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-         VALUES (?1, ?2, 'python', ?3, ?4)",
-        params![rel_path, hash, bytes.len() as i64, now],
-    )?;
+    let changed = indexer::index_file(conn, repo_root, rel_path, now)?;
+    if changed {
+        resolver::resolve_edges_with_repo(conn, Some(repo_root))?;
+    }
 
-    indexer::python::parse_python_file(conn, rel_path, &bytes)?;
-    resolver::resolve_edges(conn)?;
-
-    Ok(true)
+    Ok(changed)
 }
 
 /// Remove all indexed graph/FTS records for a deleted Python file.
@@ -784,14 +761,18 @@ fn clear_file_records(conn: &Connection, rel_path: &str) -> Result<()> {
 }
 
 /// Start the Verigraph MCP server over stdio.
-pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf) -> Result<()> {
+pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf, watch: bool) -> Result<()> {
     let server = VerigraphServer::new(db_path, repo_root.clone())?;
-    let _watcher = watcher::spawn_watcher(repo_root, Arc::clone(&server.conn))
-        .map_err(|e| {
-            eprintln!("[verigraph-watcher] disabled: {e}");
-            e
-        })
-        .ok();
+    let _watcher = if watch {
+        watcher::spawn_watcher(repo_root, Arc::clone(&server.conn))
+            .map_err(|e| {
+                eprintln!("[verigraph-watcher] disabled: {e}");
+                e
+            })
+            .ok()
+    } else {
+        None
+    };
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())

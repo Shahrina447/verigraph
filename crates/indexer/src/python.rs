@@ -1,5 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 pub fn parse_python_file(
@@ -44,6 +45,7 @@ pub fn parse_python_file(
     let mut qname_stack: Vec<String> =
         vec![file_path.trim_end_matches(".py").replace('/', ".")];
     let mut class_stack: Vec<Option<String>> = vec![]; // None = inside function/module, Some(name) = inside class
+    let mut bindings_stack: Vec<HashMap<String, String>> = vec![HashMap::new()];
 
     walk_node(
         conn,
@@ -53,11 +55,13 @@ pub fn parse_python_file(
         &mut scope_stack,
         &mut qname_stack,
         &mut class_stack,
+        &mut bindings_stack,
     )?;
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_node(
     conn: &Connection,
     node: Node,
@@ -66,6 +70,7 @@ fn walk_node(
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
     class_stack: &mut Vec<Option<String>>,
+    bindings_stack: &mut Vec<HashMap<String, String>>,
 ) -> Result<()> {
     let kind = node.kind();
 
@@ -98,14 +103,16 @@ fn walk_node(
                 scope_stack.push(id);
                 qname_stack.push(name.clone());
                 class_stack.push(Some(name)); // entering a class scope
+                bindings_stack.push(HashMap::new());
 
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
                         walk_node(conn, child, source, file_path,
-                                  scope_stack, qname_stack, class_stack)?;
+                                  scope_stack, qname_stack, class_stack, bindings_stack)?;
                     }
                 }
 
+                bindings_stack.pop();
                 class_stack.pop();
                 qname_stack.pop();
                 scope_stack.pop();
@@ -124,7 +131,7 @@ fn walk_node(
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
                         walk_node(conn, child, source, file_path,
-                                  scope_stack, qname_stack, class_stack)?;
+                                  scope_stack, qname_stack, class_stack, bindings_stack)?;
                     }
                 }
                 return Ok(());
@@ -160,14 +167,16 @@ fn walk_node(
                 scope_stack.push(id);
                 qname_stack.push(name);
                 class_stack.push(None); // entering a function — not a class scope
+                bindings_stack.push(HashMap::new());
 
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
                         walk_node(conn, child, source, file_path,
-                                  scope_stack, qname_stack, class_stack)?;
+                                  scope_stack, qname_stack, class_stack, bindings_stack)?;
                     }
                 }
 
+                bindings_stack.pop();
                 class_stack.pop();
                 qname_stack.pop();
                 scope_stack.pop();
@@ -245,11 +254,41 @@ fn walk_node(
         }
 
         // ------------------------------------------------------------------
+        // assignment — lightweight local receiver-type inference:
+        // `adapter = HTTPAdapter()` records `adapter -> HTTPAdapter`
+        // ------------------------------------------------------------------
+        "assignment" => {
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                if left.kind() == "identifier" && right.kind() == "call" {
+                    if let Some(ctor_node) = right.child_by_field_name("function") {
+                        let ctor = node_text(ctor_node, source);
+                        let tail = ctor.rsplit('.').next().unwrap_or(&ctor);
+                        if tail.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                            let var_name = node_text(left, source);
+                            if let Some(scope) = bindings_stack.last_mut() {
+                                scope.insert(var_name, ctor);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
         // call expression — record an unresolved_ref
         // ------------------------------------------------------------------
         "call" => {
             if let Some(func_node) = node.child_by_field_name("function") {
-                let raw_symbol = node_text(func_node, source);
+                let mut raw_symbol = node_text(func_node, source);
+                // Rewrite `var.method` -> `InferredType.method` if `var` is bound in scope
+                if let Some((head, tail)) = raw_symbol.split_once('.') {
+                    if let Some(ty) = lookup_binding(bindings_stack, head) {
+                        raw_symbol = format!("{ty}.{tail}");
+                    }
+                }
                 let line = node.start_position().row as i64 + 1;
                 if let Some(src_id) = scope_stack.last() {
                     // Change 4 prep — record the innermost enclosing class so the
@@ -276,11 +315,18 @@ fn walk_node(
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
             walk_node(conn, child, source, file_path,
-                      scope_stack, qname_stack, class_stack)?;
+                      scope_stack, qname_stack, class_stack, bindings_stack)?;
         }
     }
 
     Ok(())
+}
+
+fn lookup_binding<'a>(bindings_stack: &'a [HashMap<String, String>], name: &str) -> Option<&'a str> {
+    bindings_stack
+        .iter()
+        .rev()
+        .find_map(|scope| scope.get(name).map(|s| s.as_str()))
 }
 
 // ---------------------------------------------------------------------------

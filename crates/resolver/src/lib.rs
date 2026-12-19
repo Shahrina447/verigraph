@@ -1,5 +1,9 @@
+pub mod scip_fallback;
+pub use scip_fallback::{ScipResolveStats, resolve_with_scip};
+
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
 
 pub struct ResolveStats {
     pub resolved_calls: usize,
@@ -8,7 +12,70 @@ pub struct ResolveStats {
     pub dropped_external_or_ambiguous: usize,
 }
 
+#[derive(Clone, Default)]
+struct TsConfigPaths {
+    base_url: String,
+    mappings: Vec<(String, Vec<String>)>,
+}
+
+fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
+    let Some(root) = repo_root else {
+        return TsConfigPaths::default();
+    };
+    let tsconfig_path = root.join("tsconfig.json");
+    let Ok(raw) = std::fs::read_to_string(&tsconfig_path) else {
+        return TsConfigPaths::default();
+    };
+    // Strip simple `//` line comments common in tsconfig.json
+    let cleaned: String = raw
+        .lines()
+        .map(|l| {
+            let trimmed = l.trim_start();
+            if trimmed.starts_with("//") { "" } else { l }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return TsConfigPaths::default();
+    };
+    let Some(opts) = val.get("compilerOptions") else {
+        return TsConfigPaths::default();
+    };
+    let raw_base_url = opts
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    let base_url = if raw_base_url == "." {
+        String::new()
+    } else {
+        raw_base_url.to_string()
+    };
+
+    let mut mappings = Vec::new();
+    if let Some(paths) = opts.get("paths").and_then(|v| v.as_object()) {
+        for (pat, targets) in paths {
+            if let Some(arr) = targets.as_array() {
+                let ts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim_start_matches("./").to_string()))
+                    .collect();
+                if !ts.is_empty() {
+                    mappings.push((pat.clone(), ts));
+                }
+            }
+        }
+    }
+    TsConfigPaths { base_url, mappings }
+}
+
 pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
+    resolve_edges_with_repo(conn, None)
+}
+
+pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> Result<ResolveStats> {
+    let ts_paths = load_tsconfig_paths(repo_root);
     let mut stats = ResolveStats {
         resolved_calls: 0,
         resolved_imports: 0,
@@ -34,7 +101,7 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
     for (import_id, file_path, module_path, symbol_name) in imports {
         // Always try to resolve the target file node first (for IMPORTS_FROM)
         let file_target =
-            resolve_module_symbol(conn, &file_path, &module_path, None, 0)?;
+            resolve_module_symbol(conn, &file_path, &module_path, None, 0, &ts_paths)?;
 
         // Then resolve the specific symbol if present
         let sym_target = if symbol_name.is_some() {
@@ -44,6 +111,7 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
                 &module_path,
                 symbol_name.as_deref(),
                 0,
+                &ts_paths,
             )?
         } else {
             None
@@ -101,13 +169,13 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
         let target = if raw_symbol.contains('.') {
             // Attribute access — treat head as module/alias, tail as symbol
             let (head, attr) = raw_symbol.split_once('.').unwrap();
-            find_imported_target(conn, &file_path, head, Some(attr))?
+            find_imported_target(conn, &file_path, head, Some(attr), &ts_paths)?
         } else {
             // Bare name — check same file first, then imports
             let local_id = format!("{file_path}::{raw_symbol}");
             find_node_exists(conn, &local_id)?
                 .or_else(|| {
-                    find_imported_target(conn, &file_path, &raw_symbol, None)
+                    find_imported_target(conn, &file_path, &raw_symbol, None, &ts_paths)
                         .ok()
                         .flatten()
                 })
@@ -141,8 +209,14 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
     };
 
     for (src_id, raw_symbol, file_path, line, enclosing_class) in refs {
-        let target =
-            resolve_call(conn, &src_id, &raw_symbol, &file_path, enclosing_class.as_deref())?;
+        let target = resolve_call(
+            conn,
+            &src_id,
+            &raw_symbol,
+            &file_path,
+            enclosing_class.as_deref(),
+            &ts_paths,
+        )?;
 
         if let Some(dst_id) = target {
             let inserted = conn.execute(
@@ -172,6 +246,7 @@ fn resolve_call(
     raw_symbol: &str,
     file_path: &str,
     enclosing_class: Option<&str>,
+    ts_paths: &TsConfigPaths,
 ) -> Result<Option<String>> {
     // Split on the first dot only
     let (head, attr) = match raw_symbol.split_once('.') {
@@ -179,8 +254,8 @@ fn resolve_call(
         None => (raw_symbol.trim(), None),
     };
 
-    // Change 4a — self.method() / cls.method()
-    if head == "self" || head == "cls" {
+    // Change 4a — self.method() / cls.method() / this.method()
+    if head == "self" || head == "cls" || head == "this" {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             // Strip any further chained attribute (e.g. self.foo.bar → try foo first)
             let bare_method = method.split('.').next().unwrap_or(method);
@@ -234,15 +309,28 @@ fn resolve_call(
         }
 
         // Imported symbol / alias
-        return find_imported_target(conn, file_path, head, None);
+        return find_imported_target(conn, file_path, head, None, ts_paths);
+    }
+
+    // Same-file class-qualified call (e.g. from local receiver-type inference `HTTPAdapter.send`)
+    if let Some(method) = attr {
+        let bare_method = method.split('.').next().unwrap_or(method);
+        let direct = format!("{file_path}::{head}.{bare_method}");
+        if let Some(id) = find_node_exists(conn, &direct)? {
+            return Ok(Some(id));
+        }
+        if let Some(id) = find_in_parents(conn, file_path, head, bare_method)? {
+            return Ok(Some(id));
+        }
     }
 
     // Module-qualified call: module.symbol()
-    find_imported_target(conn, file_path, head, attr)
+    find_imported_target(conn, file_path, head, attr, ts_paths)
 }
 
 // ---------------------------------------------------------------------------
-// find_in_parents — search a class's direct parent(s) for a method
+// find_in_parents — BFS walk up HERITAGE (inherits) edges to find a method
+// across multi-level inheritance chains and mixins (cycle-safe, max depth 8).
 // ---------------------------------------------------------------------------
 fn find_in_parents(
     conn: &Connection,
@@ -250,28 +338,39 @@ fn find_in_parents(
     class_name: &str,
     method: &str,
 ) -> Result<Option<String>> {
-    let class_id = format!("{file_path}::{class_name}");
+    use std::collections::{HashSet, VecDeque};
 
-    // Load all parent class node IDs from inherits edges
-    let parents: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT dst_id FROM edges WHERE src_id = ?1 AND kind = 'inherits'",
-        )?;
-        let rows = stmt.query_map(params![class_id], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let start_id = format!("{file_path}::{class_name}");
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    visited.insert(start_id.clone());
+    queue.push_back((start_id, 0));
 
-    for parent_id in parents {
-        // parent_id is like "other/file.py::ParentClass"
-        let (parent_file, _, parent_class) = {
-            let mut parts = parent_id.splitn(2, "::");
-            let pf = parts.next().unwrap_or("").to_string();
-            let pc = parts.next().unwrap_or("").to_string();
-            (pf, "::", pc)
+    while let Some((current_id, depth)) = queue.pop_front() {
+        if depth >= 8 {
+            continue;
+        }
+        let parents: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT dst_id FROM edges WHERE src_id = ?1 AND kind = 'inherits'",
+            )?;
+            let rows = stmt.query_map(params![current_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let method_id = format!("{parent_file}::{parent_class}.{method}");
-        if let Some(id) = find_node_exists(conn, &method_id)? {
-            return Ok(Some(id));
+
+        for parent_id in parents {
+            if !visited.insert(parent_id.clone()) {
+                continue;
+            }
+            let (parent_file, parent_class) = match parent_id.split_once("::") {
+                Some((pf, pc)) => (pf, pc),
+                None => continue,
+            };
+            let method_id = format!("{parent_file}::{parent_class}.{method}");
+            if let Some(id) = find_node_exists(conn, &method_id)? {
+                return Ok(Some(id));
+            }
+            queue.push_back((parent_id, depth + 1));
         }
     }
     Ok(None)
@@ -296,6 +395,7 @@ fn find_imported_target(
     file_path: &str,
     head: &str,
     attr: Option<&str>,
+    ts_paths: &TsConfigPaths,
 ) -> Result<Option<String>> {
     // Collect every import row this head can denote: a bound alias
     // (`from m import C as Alias`), an imported symbol (`from m import C`),
@@ -334,6 +434,7 @@ fn find_imported_target(
                         &module_path,
                         Some(candidate),
                         0,
+                        ts_paths,
                     )? {
                         return Ok(Some(id));
                     }
@@ -343,15 +444,25 @@ fn find_imported_target(
             // or to the module file node for a plain `import module` row.
             None => {
                 if let Some(sym) = imported_sym.as_deref() {
-                    if let Some(id) =
-                        resolve_module_symbol(conn, file_path, &module_path, Some(sym), 0)?
-                    {
+                    if let Some(id) = resolve_module_symbol(
+                        conn,
+                        file_path,
+                        &module_path,
+                        Some(sym),
+                        0,
+                        ts_paths,
+                    )? {
                         return Ok(Some(id));
                     }
                 } else if module_path == head {
-                    if let Some(id) =
-                        resolve_module_symbol(conn, file_path, &module_path, None, 0)?
-                    {
+                    if let Some(id) = resolve_module_symbol(
+                        conn,
+                        file_path,
+                        &module_path,
+                        None,
+                        0,
+                        ts_paths,
+                    )? {
                         return Ok(Some(id));
                     }
                 }
@@ -368,43 +479,131 @@ fn resolve_module_symbol(
     module_path: &str,
     symbol_name: Option<&str>,
     depth: usize,
+    ts_paths: &TsConfigPaths,
 ) -> Result<Option<String>> {
     if depth > 5 {
         return Ok(None);
     }
 
-    let rel_base = if module_path.starts_with('.') {
-        // Relative import: every leading dot beyond the first pops one parent
-        // directory (from .x -> dir/x, from ..x -> parent_of_dir/x, ...).
-        let leading_dots = module_path.chars().take_while(|c| *c == '.').count();
-        let stripped = module_path.trim_start_matches('.');
-        let mut dir = current_file
-            .rsplit_once('/')
-            .map(|(dir, _)| dir.to_string())
-            .unwrap_or_default();
-        for _ in 1..leading_dots {
-            dir = dir
-                .rsplit_once('/')
-                .map(|(parent, _)| parent.to_string())
-                .unwrap_or_default();
-        }
-        if stripped.is_empty() {
-            dir
-        } else if dir.is_empty() {
-            stripped.replace('.', "/")
-        } else {
-            format!("{dir}/{}", stripped.replace('.', "/"))
-        }
-    } else {
-        module_path.replace('.', "/")
-    };
+    let is_ts = current_file.ends_with(".ts")
+        || current_file.ends_with(".tsx")
+        || module_path.starts_with("./")
+        || module_path.starts_with("../")
+        || module_path.starts_with("@/")
+        || module_path.contains('/');
 
-    let file_candidates = [
-        format!("{rel_base}.py"),
-        format!("{rel_base}/__init__.py"),
-        format!("src/{rel_base}.py"),
-        format!("src/{rel_base}/__init__.py"),
-    ];
+    let file_candidates: Vec<String> = if is_ts {
+        let mut bases: Vec<String> = Vec::new();
+
+        // 1. Check tsconfig.json compilerOptions.paths (e.g. "@/*" -> ["src/*"])
+        for (pat, targets) in &ts_paths.mappings {
+            if let Some(pat_prefix) = pat.strip_suffix('*') {
+                if let Some(rest) = module_path.strip_prefix(pat_prefix) {
+                    for t in targets {
+                        let target_prefix = t.strip_suffix('*').unwrap_or(t);
+                        let joined = if ts_paths.base_url.is_empty() {
+                            format!("{target_prefix}{rest}")
+                        } else {
+                            format!("{}/{target_prefix}{rest}", ts_paths.base_url)
+                        };
+                        bases.push(joined);
+                    }
+                }
+            } else if pat == module_path {
+                for t in targets {
+                    let joined = if ts_paths.base_url.is_empty() {
+                        t.clone()
+                    } else {
+                        format!("{}/{t}", ts_paths.base_url)
+                    };
+                    bases.push(joined);
+                }
+            }
+        }
+
+        // 2. Relative or bare/alias path fallback (including zero-config `@/` -> `src/` or root)
+        let effective_mod = module_path
+            .strip_prefix("@/")
+            .or_else(|| module_path.strip_prefix("~/"))
+            .unwrap_or(module_path);
+
+        let mut parts: Vec<&str> = if module_path.starts_with('.') {
+            let dir = current_file
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("");
+            if dir.is_empty() {
+                vec![]
+            } else {
+                dir.split('/').collect()
+            }
+        } else {
+            vec![]
+        };
+
+        for seg in effective_mod.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        bases.push(parts.join("/"));
+
+        let mut cands = Vec::new();
+        for raw_base in bases {
+            let rel_base = raw_base
+                .strip_suffix(".ts")
+                .or_else(|| raw_base.strip_suffix(".tsx"))
+                .unwrap_or(&raw_base);
+            cands.push(format!("{rel_base}.ts"));
+            cands.push(format!("{rel_base}.tsx"));
+            cands.push(format!("{rel_base}/index.ts"));
+            cands.push(format!("{rel_base}/index.tsx"));
+            if !rel_base.starts_with("src/") {
+                cands.push(format!("src/{rel_base}.ts"));
+                cands.push(format!("src/{rel_base}.tsx"));
+                cands.push(format!("src/{rel_base}/index.ts"));
+                cands.push(format!("src/{rel_base}/index.tsx"));
+            }
+        }
+        cands
+    } else {
+        let rel_base = if module_path.starts_with('.') {
+            // Relative import: every leading dot beyond the first pops one parent
+            // directory (from .x -> dir/x, from ..x -> parent_of_dir/x, ...).
+            let leading_dots = module_path.chars().take_while(|c| *c == '.').count();
+            let stripped = module_path.trim_start_matches('.');
+            let mut dir = current_file
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .unwrap_or_default();
+            for _ in 1..leading_dots {
+                dir = dir
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent.to_string())
+                    .unwrap_or_default();
+            }
+            if stripped.is_empty() {
+                dir
+            } else if dir.is_empty() {
+                stripped.replace('.', "/")
+            } else {
+                format!("{dir}/{}", stripped.replace('.', "/"))
+            }
+        } else {
+            module_path.replace('.', "/")
+        };
+
+        vec![
+            format!("{rel_base}.py"),
+            format!("{rel_base}/__init__.py"),
+            format!("src/{rel_base}.py"),
+            format!("src/{rel_base}/__init__.py"),
+        ]
+    };
 
     for cand in &file_candidates {
         let file_node = format!("file::{cand}");
@@ -417,8 +616,11 @@ fn resolve_module_symbol(
             if let Some(id) = find_node_exists(conn, &sym_node)? {
                 return Ok(Some(id));
             }
-            // Follow barrel re-export inside __init__.py
-            if cand.ends_with("__init__.py") {
+            // Follow barrel re-export inside __init__.py / index.ts / index.tsx
+            if cand.ends_with("__init__.py")
+                || cand.ends_with("index.ts")
+                || cand.ends_with("index.tsx")
+            {
                 if let Some((next_mod, next_sym)) = conn
                     .query_row(
                         "SELECT module_path, symbol_name FROM imports
@@ -441,7 +643,30 @@ fn resolve_module_symbol(
                         &next_mod,
                         next_sym.as_deref(),
                         depth + 1,
+                        ts_paths,
                     );
+                }
+
+                // Follow wildcard barrel re-exports (`export * from './sub'`)
+                let wildcard_mods: Vec<String> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT module_path FROM imports
+                         WHERE file_path = ?1 AND is_wildcard = 1 AND is_reexport = 1",
+                    )?;
+                    let rows = stmt.query_map(params![cand], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for next_mod in wildcard_mods {
+                    if let Some(id) = resolve_module_symbol(
+                        conn,
+                        cand,
+                        &next_mod,
+                        Some(sym),
+                        depth + 1,
+                        ts_paths,
+                    )? {
+                        return Ok(Some(id));
+                    }
                 }
             }
         } else {
@@ -450,4 +675,57 @@ fn resolve_module_symbol(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_inheritance_resolves_grandparent_method() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('m.py', 'h1', 'python', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES
+             ('m.py::Grand', 'class', 'Grand', 'm.Grand', 'm.py', 1, 4, 0, 10, 'class Grand:', ''),
+             ('m.py::Grand.helper', 'func', 'helper', 'm.Grand.helper', 'm.py', 2, 4, 0, 10, 'def helper(self):', ''),
+             ('m.py::Mid', 'class', 'Mid', 'm.Mid', 'm.py', 5, 7, 0, 10, 'class Mid(Grand):', ''),
+             ('m.py::Child', 'class', 'Child', 'm.Child', 'm.py', 8, 12, 0, 10, 'class Child(Mid):', ''),
+             ('m.py::Child.run', 'func', 'run', 'm.Child.run', 'm.py', 9, 12, 0, 10, 'def run(self):', '')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line, enclosing_class)
+             VALUES
+             ('m.py::Mid', 'Grand', 'inherits', 'm.py', 5, NULL),
+             ('m.py::Child', 'Mid', 'inherits', 'm.py', 8, NULL),
+             ('m.py::Child.run', 'self.helper', 'calls', 'm.py', 10, 'Child')",
+            [],
+        )
+        .unwrap();
+
+        let stats = resolve_edges(&conn).unwrap();
+        assert_eq!(stats.resolved_inherits, 2);
+        assert_eq!(stats.resolved_calls, 1);
+
+        let dst: String = conn
+            .query_row(
+                "SELECT dst_id FROM edges WHERE src_id = 'm.py::Child.run' AND kind = 'calls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst, "m.py::Grand.helper");
+    }
 }

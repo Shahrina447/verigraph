@@ -81,14 +81,22 @@ impl ContextSlice {
                 ZoomLevel::L1 => "L1:contract",
                 ZoomLevel::L2 => "L2:source",
             };
+            let lang = if n.file_path.ends_with(".tsx") {
+                "tsx"
+            } else if n.file_path.ends_with(".ts") {
+                "ts"
+            } else {
+                "python"
+            };
             out.push_str(&format!(
-                "## [{}] {} `{}` ({}:{}-{})\n```python\n{}\n```\n\n",
+                "## [{}] {} `{}` ({}:{}-{})\n```{}\n{}\n```\n\n",
                 zoom_tag,
                 n.direction,
                 n.qualified_name,
                 n.file_path,
                 n.start_line,
                 n.end_line,
+                lang,
                 n.content.trim_end()
             ));
         }

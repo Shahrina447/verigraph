@@ -1,4 +1,5 @@
 pub mod python;
+pub mod typescript;
 
 pub use slicer::schema::init_db as init_schema;
 
@@ -19,6 +20,8 @@ pub struct IndexStats {
 pub trait LanguageParser: Send + Sync {
     /// File extension this parser handles (without the dot, e.g. "py").
     fn extension(&self) -> &'static str;
+    /// Language label stored in the `files.language` column.
+    fn language(&self) -> &'static str;
     /// Parse `source` bytes from `rel_path` and insert nodes/imports/refs into `conn`.
     fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()>;
 }
@@ -27,19 +30,58 @@ pub trait LanguageParser: Send + Sync {
 pub struct PythonParser;
 impl LanguageParser for PythonParser {
     fn extension(&self) -> &'static str { "py" }
+    fn language(&self) -> &'static str { "python" }
     fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
         python::parse_python_file(conn, rel_path, source)
     }
 }
 
+/// Built-in TypeScript (`.ts`) parser wrapper.
+pub struct TypeScriptParser;
+impl LanguageParser for TypeScriptParser {
+    fn extension(&self) -> &'static str { "ts" }
+    fn language(&self) -> &'static str { "typescript" }
+    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
+        typescript::parse_typescript_file(conn, rel_path, source, false)
+    }
+}
+
+/// Built-in TSX (`.tsx`) parser wrapper.
+pub struct TsxParser;
+impl LanguageParser for TsxParser {
+    fn extension(&self) -> &'static str { "tsx" }
+    fn language(&self) -> &'static str { "tsx" }
+    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
+        typescript::parse_typescript_file(conn, rel_path, source, true)
+    }
+}
+
+/// Route a file extension (without leading dot) to its registered `LanguageParser`.
+pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
+    match ext {
+        "py" => Some(Box::new(PythonParser)),
+        "ts" => Some(Box::new(TypeScriptParser)),
+        "tsx" => Some(Box::new(TsxParser)),
+        _ => None,
+    }
+}
+
 /// Index or re-index a single file. Returns true if the file was (re-)indexed,
-/// false if the hash matched and it was skipped.
+/// false if the hash matched and it was skipped (or extension is unsupported).
 pub fn index_file(
     conn: &Connection,
     repo_root: &Path,
     rel_path: &str,
     now: i64,
 ) -> Result<bool> {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let Some(parser) = parser_for_extension(ext) else {
+        return Ok(false);
+    };
+
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path)?;
     let hash = format!("{:016x}", xxh3_64(&bytes));
@@ -68,11 +110,11 @@ pub fn index_file(
     conn.execute("DELETE FROM files WHERE file_path = ?1", params![rel_path])?;
     conn.execute(
         "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-         VALUES (?1, ?2, 'python', ?3, ?4)",
-        params![rel_path, hash, bytes.len() as i64, now],
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![rel_path, hash, parser.language(), bytes.len() as i64, now],
     )?;
 
-    python::parse_python_file(conn, rel_path, &bytes)?;
+    parser.parse_file(conn, rel_path, &bytes)?;
     Ok(true)
 }
 
@@ -88,7 +130,7 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
         let path = entry.path();
         if !path.is_file() { continue; }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "py" { continue; }
+        if parser_for_extension(ext).is_none() { continue; }
 
         let rel_path = path
             .strip_prefix(repo_root)
@@ -103,4 +145,73 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_receiver_type_inference() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py', 'h1', 'python', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        let src = b"\
+class HTTPAdapter:
+    def send(self):
+        return 1
+
+def run():
+    adapter = HTTPAdapter()
+    adapter.send()
+";
+        python::parse_python_file(&conn, "a.py", src).unwrap();
+
+        let raw: String = conn
+            .query_row(
+                "SELECT raw_symbol FROM unresolved_refs WHERE src_id = 'a.py::run' AND line = 7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, "HTTPAdapter.send");
+    }
+
+    #[test]
+    fn typescript_receiver_type_inference() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.ts', 'h1', 'typescript', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        let src = b"\
+class UserService {
+  getUser(id: string) { return id; }
+}
+export function run() {
+  const svc = new UserService();
+  svc.getUser('1');
+}
+";
+        typescript::parse_typescript_file(&conn, "a.ts", src, false).unwrap();
+
+        let raw: String = conn
+            .query_row(
+                "SELECT raw_symbol FROM unresolved_refs WHERE src_id = 'a.ts::run' AND line = 6",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, "UserService.getUser");
+    }
 }
