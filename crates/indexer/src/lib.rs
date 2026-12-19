@@ -74,6 +74,18 @@ pub fn index_file(
     rel_path: &str,
     now: i64,
 ) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let indexed = index_file_inner(&tx, repo_root, rel_path, now)?;
+    tx.commit()?;
+    Ok(indexed)
+}
+
+fn index_file_inner(
+    conn: &Connection,
+    repo_root: &Path,
+    rel_path: &str,
+    now: i64,
+) -> Result<bool> {
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -120,6 +132,7 @@ pub fn index_file(
 
 pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStats> {
     let mut stats = IndexStats { indexed: 0, skipped: 0 };
+    let tx = conn.unchecked_transaction()?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -138,12 +151,13 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
             .to_string_lossy()
             .replace('\\', "/");
 
-        match index_file(conn, repo_root, &rel_path, now)? {
+        match index_file_inner(&tx, repo_root, &rel_path, now)? {
             true  => stats.indexed += 1,
             false => stats.skipped += 1,
         }
     }
 
+    tx.commit()?;
     Ok(stats)
 }
 

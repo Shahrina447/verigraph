@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use protobuf::Message;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use scip::types::{Index, SymbolRole};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -32,6 +32,51 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
 
     let mut stats = ScipResolveStats::default();
 
+    let mut exact_files = HashSet::new();
+    let mut suffix_files = HashMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT file_path FROM files ORDER BY length(file_path), file_path")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let file_path = row?;
+            exact_files.insert(file_path.clone());
+
+            let mut suffix = file_path.as_str();
+            while let Some(pos) = suffix.find('/') {
+                suffix = &suffix[pos + 1..];
+                suffix_files
+                    .entry(suffix.to_string())
+                    .or_insert_with(|| file_path.clone());
+            }
+        }
+    }
+
+    let mut nodes_by_file: HashMap<String, Vec<(String, i64, i64)>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT file_path, id, start_line, end_line
+             FROM nodes
+             WHERE kind != 'file'
+             ORDER BY file_path, (end_line - start_line), start_line DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (file_path, id, start_line, end_line) = row?;
+            nodes_by_file
+                .entry(file_path)
+                .or_default()
+                .push((id, start_line, end_line));
+        }
+    }
+
     // 1. Build symbol -> verigraph node_id map from SCIP definition occurrences.
     let mut symbol_to_node: HashMap<String, String> = HashMap::new();
     let def_bit = SymbolRole::Definition as i32;
@@ -42,7 +87,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             .replace('\\', "/")
             .trim_start_matches("./")
             .to_string();
-        let Some(rel_path) = resolve_db_file_path(conn, &raw_rel_path)? else {
+        let Some(rel_path) = resolve_db_file_path(&exact_files, &suffix_files, &raw_rel_path)
+        else {
             continue;
         };
         for occ in &doc.occurrences {
@@ -54,7 +100,7 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
                 continue;
             }
             let def_line = occ.range[0] as i64 + 1;
-            if let Some(node_id) = find_innermost_node_at(conn, &rel_path, def_line)? {
+            if let Some(node_id) = find_innermost_in_mem(&nodes_by_file, rel_path, def_line) {
                 symbol_to_node.entry(occ.symbol.clone()).or_insert(node_id);
                 stats.scip_definitions += 1;
             }
@@ -65,9 +111,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
         return Ok(stats);
     }
 
-    // 2. Build (file_path, start_line_1based) -> Vec<ScipRefOcc> AND exact (file_path, line, col) -> dst_node_id
+    // 2. Build a (file_path, start_line_1based) -> Vec<ScipRefOcc> index.
     let mut line_occs: HashMap<(String, i64), Vec<ScipRefOcc>> = HashMap::new();
-    let mut pos_occs: HashMap<(String, i64, i64), String> = HashMap::new();
 
     for doc in &index.documents {
         let raw_rel_path = doc
@@ -75,7 +120,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             .replace('\\', "/")
             .trim_start_matches("./")
             .to_string();
-        let Some(rel_path) = resolve_db_file_path(conn, &raw_rel_path)? else {
+        let Some(rel_path) = resolve_db_file_path(&exact_files, &suffix_files, &raw_rel_path)
+        else {
             continue;
         };
         for occ in &doc.occurrences {
@@ -87,9 +133,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             };
             let line = occ.range[0] as i64 + 1;
             let col = occ.range[1] as i64;
-            pos_occs.insert((rel_path.clone(), line, col), dst_node_id.clone());
             line_occs
-                .entry((rel_path.clone(), line))
+                .entry((rel_path.to_string(), line))
                 .or_default()
                 .push(ScipRefOcc {
                     col,
@@ -124,6 +169,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    let tx = conn.unchecked_transaction()?;
+
     for (src_id, raw_symbol, kind, file_path, line) in unresolved {
         if kind == "calls" && existing_call_lines.contains(&(src_id.clone(), line)) {
             continue;
@@ -135,7 +182,7 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        let inserted = conn.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO edges
              (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
              VALUES (?1, ?2, ?3, ?4, ?5, 1.0, 'scip')",
@@ -150,7 +197,7 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
 
     // 5. Resolve remaining unresolved imports via SCIP occurrences.
     let unresolved_imports: Vec<(i64, String, Option<String>, i64)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id, file_path, symbol_name, line FROM imports WHERE resolved_node_id IS NULL",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -174,11 +221,11 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        conn.execute(
+        tx.execute(
             "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2",
             params![dst_id, import_id],
         )?;
-        let inserted = conn.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO edges
              (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
              VALUES (?1, ?2, 'symbol_import', ?3, ?4, 1.0, 'scip')",
@@ -187,53 +234,34 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
         stats.scip_resolved_imports += inserted;
     }
 
-    let _ = pos_occs; // keeps exact (file_path, line, col) index available if col is added later
-    slicer::schema::refresh_call_counts(conn)?;
+    slicer::schema::refresh_call_counts(&tx)?;
+    tx.commit()?;
 
     Ok(stats)
 }
 
-fn resolve_db_file_path(conn: &Connection, rel_path: &str) -> Result<Option<String>> {
-    if let Some(path) = conn
-        .query_row(
-            "SELECT file_path FROM files WHERE file_path = ?1",
-            params![rel_path],
-            |r| r.get(0),
-        )
-        .optional()?
-    {
-        return Ok(Some(path));
-    }
-
-    if rel_path.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(conn
-        .query_row(
-            "SELECT file_path FROM files
-             WHERE substr(file_path, -length(?1)) = ?1
-               AND substr(file_path, -length(?1) - 1, 1) = '/'
-             ORDER BY length(file_path), file_path
-             LIMIT 1",
-            params![rel_path],
-            |r| r.get(0),
-        )
-        .optional()?)
+fn resolve_db_file_path<'a>(
+    exact_files: &'a HashSet<String>,
+    suffix_files: &'a HashMap<String, String>,
+    rel_path: &str,
+) -> Option<&'a str> {
+    exact_files
+        .get(rel_path)
+        .or_else(|| suffix_files.get(rel_path))
+        .map(String::as_str)
 }
 
-fn find_innermost_node_at(conn: &Connection, file_path: &str, line: i64) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM nodes
-             WHERE file_path = ?1 AND kind != 'file'
-               AND start_line <= ?2 AND end_line >= ?2
-             ORDER BY (end_line - start_line) ASC, start_line DESC
-             LIMIT 1",
-            params![file_path, line],
-            |r| r.get(0),
-        )
-        .optional()?)
+fn find_innermost_in_mem(
+    nodes_by_file: &HashMap<String, Vec<(String, i64, i64)>>,
+    file_path: &str,
+    line: i64,
+) -> Option<String> {
+    let nodes = nodes_by_file.get(file_path)?;
+    nodes
+        .iter()
+        .filter(|(_, start, end)| *start <= line && *end >= line)
+        .min_by_key(|(_, start, end)| (*end - *start, std::cmp::Reverse(*start)))
+        .map(|(id, _, _)| id.clone())
 }
 
 fn pick_matching_occ(occs: &[ScipRefOcc], src_id: &str, raw_symbol: &str) -> Option<String> {

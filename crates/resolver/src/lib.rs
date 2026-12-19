@@ -76,6 +76,8 @@ pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
 
 pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> Result<ResolveStats> {
     let ts_paths = load_tsconfig_paths(repo_root);
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
     let mut stats = ResolveStats {
         resolved_calls: 0,
         resolved_imports: 0,
@@ -234,6 +236,7 @@ pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> R
     // Pass 3 — Refresh degree counters
     slicer::schema::refresh_call_counts(conn)?;
 
+    tx.commit()?;
     Ok(stats)
 }
 

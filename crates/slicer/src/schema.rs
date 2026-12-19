@@ -6,6 +6,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
 
         -- 1. File tracking table for incremental indexing (SHA-256 hash check)
         CREATE TABLE IF NOT EXISTS files (
