@@ -98,33 +98,33 @@ fn index_file_inner(
     let bytes = fs::read(&full_path)?;
     let hash = format!("{:016x}", xxh3_64(&bytes));
 
-    let existing: Option<String> = conn.query_row(
-        "SELECT content_hash FROM files WHERE file_path = ?1",
-        params![rel_path],
-        |row| row.get(0),
-    ).optional()?;
+    let existing: Option<String> = conn
+        .prepare_cached("SELECT content_hash FROM files WHERE file_path = ?1")?
+        .query_row(params![rel_path], |row| row.get(0))
+        .optional()?;
 
     if existing.as_deref() == Some(&hash) {
         return Ok(false);
     }
 
     // Delete outgoing edges before cascade so stale cross-file edges don't accumulate
-    conn.execute(
+    conn.prepare_cached(
         "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-        params![rel_path],
-    )?;
+    )?
+    .execute(params![rel_path])?;
     // kb_fts rows have no FK to nodes, so they must be cleared explicitly or
     // re-indexed files leave duplicate/stale FTS entries behind.
-    conn.execute(
+    conn.prepare_cached(
         "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-        params![rel_path],
-    )?;
-    conn.execute("DELETE FROM files WHERE file_path = ?1", params![rel_path])?;
-    conn.execute(
+    )?
+    .execute(params![rel_path])?;
+    conn.prepare_cached("DELETE FROM files WHERE file_path = ?1")?
+        .execute(params![rel_path])?;
+    conn.prepare_cached(
         "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![rel_path, hash, parser.language(), bytes.len() as i64, now],
-    )?;
+    )?
+    .execute(params![rel_path, hash, parser.language(), bytes.len() as i64, now])?;
 
     parser.parse_file(conn, rel_path, &bytes)?;
     Ok(true)

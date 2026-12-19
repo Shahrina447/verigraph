@@ -122,33 +122,33 @@ pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> R
         // Update resolved_node_id to whichever we found (symbol preferred)
         let resolved = sym_target.as_ref().or(file_target.as_ref());
         if let Some(target_id) = resolved {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2",
-                params![target_id, import_id],
-            )?;
+            )?
+            .execute(params![target_id, import_id])?;
         }
 
         let src_file_node = format!("file::{file_path}");
 
         // IMPORTS_FROM: file → target file (always, when we found the file)
         if let Some(ref fid) = file_target {
-            let inserted = conn.execute(
+            let inserted = conn.prepare_cached(
                 "INSERT OR IGNORE INTO edges
                  (src_id, dst_id, kind, confidence, source_tier)
                  VALUES (?1, ?2, 'imports', 0.9, 'ast_scope')",
-                params![src_file_node, fid],
-            )?;
+            )?
+            .execute(params![src_file_node, fid])?;
             stats.resolved_imports += inserted;
         }
 
         // Change 3 — IMPORTS: file → symbol node (when a specific symbol resolved)
         if let Some(ref sid) = sym_target {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT OR IGNORE INTO edges
                  (src_id, dst_id, kind, confidence, source_tier)
                  VALUES (?1, ?2, 'symbol_import', 0.9, 'ast_scope')",
-                params![src_file_node, sid],
-            )?;
+            )?
+            .execute(params![src_file_node, sid])?;
             // Note: edge kind is 'symbol_import' internally; to_b1_jsonl maps it to IMPORTS
         }
     }
@@ -184,12 +184,12 @@ pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> R
         };
 
         if let Some(dst_id) = target {
-            let inserted = conn.execute(
+            let inserted = conn.prepare_cached(
                 "INSERT OR IGNORE INTO edges
                  (src_id, dst_id, kind, confidence, source_tier)
                  VALUES (?1, ?2, 'inherits', 0.9, 'ast_scope')",
-                params![src_id, dst_id],
-            )?;
+            )?
+            .execute(params![src_id, dst_id])?;
             stats.resolved_inherits += inserted;
         } else {
             stats.dropped_external_or_ambiguous += 1;
@@ -221,12 +221,12 @@ pub fn resolve_edges_with_repo(conn: &Connection, repo_root: Option<&Path>) -> R
         )?;
 
         if let Some(dst_id) = target {
-            let inserted = conn.execute(
+            let inserted = conn.prepare_cached(
                 "INSERT OR IGNORE INTO edges
                  (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
                  VALUES (?1, ?2, 'calls', ?3, ?4, 0.9, 'ast_scope')",
-                params![src_id, dst_id, line, raw_symbol],
-            )?;
+            )?
+            .execute(params![src_id, dst_id, line, raw_symbol])?;
             stats.resolved_calls += inserted;
         } else {
             stats.dropped_external_or_ambiguous += 1;
@@ -384,13 +384,8 @@ fn find_in_parents(
 // ---------------------------------------------------------------------------
 
 fn find_node_exists(conn: &Connection, node_id: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM nodes WHERE id = ?1",
-            params![node_id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    let mut stmt = conn.prepare_cached("SELECT id FROM nodes WHERE id = ?1")?;
+    Ok(stmt.query_row(params![node_id], |r| r.get(0)).optional()?)
 }
 
 fn find_imported_target(
@@ -405,7 +400,7 @@ fn find_imported_target(
     // or a plain module import (`import m`). Rows are tried in turn instead
     // of trusting a single LIMIT 1 match.
     let rows: Vec<(String, Option<String>)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT module_path, symbol_name FROM imports
              WHERE file_path = ?1
                AND (alias = ?2 OR symbol_name = ?2 OR module_path = ?2)",
@@ -625,19 +620,16 @@ fn resolve_module_symbol(
                 || cand.ends_with("index.tsx")
             {
                 if let Some((next_mod, next_sym)) = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT module_path, symbol_name FROM imports
                          WHERE file_path = ?1
                            AND (alias = ?2 OR symbol_name = ?2)
                          LIMIT 1",
-                        params![cand, sym],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<String>>(1)?,
-                            ))
-                        },
                     )
+                    ?
+                    .query_row(params![cand, sym], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
                     .optional()?
                 {
                     return resolve_module_symbol(
@@ -652,7 +644,7 @@ fn resolve_module_symbol(
 
                 // Follow wildcard barrel re-exports (`export * from './sub'`)
                 let wildcard_mods: Vec<String> = {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT module_path FROM imports
                          WHERE file_path = ?1 AND is_wildcard = 1 AND is_reexport = 1",
                     )?;

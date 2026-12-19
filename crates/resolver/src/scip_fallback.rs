@@ -182,12 +182,12 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        let inserted = tx.execute(
+        let inserted = tx.prepare_cached(
             "INSERT OR IGNORE INTO edges
              (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
              VALUES (?1, ?2, ?3, ?4, ?5, 1.0, 'scip')",
-            params![src_id, dst_id, kind, line, raw_symbol],
-        )?;
+        )?
+        .execute(params![src_id, dst_id, kind, line, raw_symbol])?;
         if kind == "calls" {
             stats.scip_resolved_calls += inserted;
         } else if kind == "inherits" {
@@ -221,16 +221,14 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        tx.execute(
-            "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2",
-            params![dst_id, import_id],
-        )?;
-        let inserted = tx.execute(
+        tx.prepare_cached("UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2")?
+            .execute(params![dst_id, import_id])?;
+        let inserted = tx.prepare_cached(
             "INSERT OR IGNORE INTO edges
              (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
              VALUES (?1, ?2, 'symbol_import', ?3, ?4, 1.0, 'scip')",
-            params![src_file_node, dst_id, line, symbol_name],
-        )?;
+        )?
+        .execute(params![src_file_node, dst_id, line, symbol_name])?;
         stats.scip_resolved_imports += inserted;
     }
 

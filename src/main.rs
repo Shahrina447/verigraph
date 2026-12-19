@@ -4,7 +4,6 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "verigraph", about = "Local-first Rust Code Graph MCP")]
@@ -252,9 +251,7 @@ fn main() -> Result<()> {
             indexer::init_schema(&conn)?;
 
             // Pass 1: Extract files, nodes, imports, and unresolved_refs
-            let index_started = Instant::now();
             let stats = indexer::index_repository(&conn, &repo)?;
-            eprintln!("PROFILE index_repository={:.2}s", index_started.elapsed().as_secs_f64());
             println!(
                 "Done! Indexed: {} | Skipped: {} -> {}",
                 stats.indexed,
@@ -263,9 +260,7 @@ fn main() -> Result<()> {
             );
 
             // Pass 1b: Scope-strict edge resolution (no global name guessing)
-            let resolve_started = Instant::now();
             let r_stats = resolver::resolve_edges_with_repo(&conn, Some(&repo))?;
-            eprintln!("PROFILE resolve_edges={:.2}s", resolve_started.elapsed().as_secs_f64());
             println!(
                 "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {}",
                 r_stats.resolved_calls,
@@ -276,9 +271,7 @@ fn main() -> Result<()> {
 
             // Pass 2 (optional): Hybrid SCIP fallback for remaining unresolved_refs
             if let Some(scip_path) = scip {
-                let scip_started = Instant::now();
                 let s_stats = resolver::resolve_with_scip(&conn, &scip_path)?;
-                eprintln!("PROFILE resolve_with_scip={:.2}s", scip_started.elapsed().as_secs_f64());
                 println!(
                     "SCIP fallback: defs={} | calls={} | imports={} | inherits={}",
                     s_stats.scip_definitions,

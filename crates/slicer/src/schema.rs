@@ -1,6 +1,7 @@
 use rusqlite::{Connection, Result};
 
 pub fn init_db(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;

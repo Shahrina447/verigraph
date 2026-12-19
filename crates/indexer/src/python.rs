@@ -21,13 +21,14 @@ pub fn parse_python_file(
     let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
 
     // Insert root file node
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
         ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')",
-        params![
+    )?
+    .execute(params![
             file_node_id,
             file_path.rsplit('/').next().unwrap_or(file_path),
             file_path,
@@ -35,8 +36,7 @@ pub fn parse_python_file(
             total_lines,
             source.len() as i64,
             format!("module {file_path}"),
-        ],
-    )?;
+        ])?;
 
     // scope_stack  — node IDs:        "file::path", "path::Class", "path::Class.method"
     // qname_stack  — dotted names:    "src.mod", "src.mod.Class", "src.mod.Class.method"
@@ -201,12 +201,12 @@ fn walk_node(
                 } else {
                     (part, None)
                 };
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO imports
                      (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                      VALUES (?1, ?2, NULL, ?3, 0, 0, ?4)",
-                    params![file_path, module_path, alias, line],
-                )?;
+                )?
+                .execute(params![file_path, module_path, alias, line])?;
             }
         }
 
@@ -227,27 +227,26 @@ fn walk_node(
                         continue;
                     }
                     if item == "*" {
-                        conn.execute(
+                        conn.prepare_cached(
                             "INSERT INTO imports
                              (file_path, module_path, symbol_name, alias,
                               is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, NULL, NULL, 1, ?3, ?4)",
-                            params![file_path, module_path, is_reexport, line],
-                        )?;
+                        )?
+                        .execute(params![file_path, module_path, is_reexport, line])?;
                     } else {
                         let (sym, alias) = if let Some((s, a)) = item.split_once(" as ") {
                             (s.trim(), Some(a.trim()))
                         } else {
                             (item, None)
                         };
-                        conn.execute(
+                        conn.prepare_cached(
                             "INSERT INTO imports
                              (file_path, module_path, symbol_name, alias,
                               is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-                            params![file_path, module_path, sym, alias,
-                                    is_reexport, line],
-                        )?;
+                        )?
+                        .execute(params![file_path, module_path, sym, alias, is_reexport, line])?;
                     }
                 }
             }
@@ -298,12 +297,12 @@ fn walk_node(
                         .rev()
                         .find_map(|c| c.as_deref());
 
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO unresolved_refs
                          (src_id, raw_symbol, kind, file_path, line, enclosing_class)
                          VALUES (?1, ?2, 'calls', ?3, ?4, ?5)",
-                        params![src_id, raw_symbol, file_path, line, enclosing_class],
-                    )?;
+                    )?
+                    .execute(params![src_id, raw_symbol, file_path, line, enclosing_class])?;
                 }
             }
         }
@@ -354,12 +353,12 @@ fn extract_base_classes(
             if base_text.is_empty() || base_text == "object" {
                 continue;
             }
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO unresolved_refs
                  (src_id, raw_symbol, kind, file_path, line, enclosing_class)
                  VALUES (?1, ?2, 'inherits', ?3, ?4, NULL)",
-                params![class_id, base_text, file_path, line],
-            )?;
+            )?
+            .execute(params![class_id, base_text, file_path, line])?;
         }
     }
     Ok(())
@@ -383,25 +382,25 @@ fn insert_node(
     sig: &str,
     doc: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
+    )?
+    .execute(params![
             id, kind, name, qname, file_path,
             start_line, end_line,
             node.start_byte() as i64,
             node.end_byte() as i64,
             sig, doc,
-        ],
-    )?;
-    conn.execute(
+        ])?;
+    conn.prepare_cached(
         "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, name, qname, sig, doc],
-    )?;
+    )?
+    .execute(params![id, name, qname, sig, doc])?;
     Ok(())
 }
 

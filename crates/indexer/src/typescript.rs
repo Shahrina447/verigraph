@@ -25,13 +25,14 @@ pub fn parse_typescript_file(
     let file_node_id = format!("file::{file_path}");
     let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
 
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
         ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')",
-        params![
+    )?
+    .execute(params![
             file_node_id,
             file_path.rsplit('/').next().unwrap_or(file_path),
             file_path,
@@ -39,8 +40,7 @@ pub fn parse_typescript_file(
             total_lines,
             source.len() as i64,
             format!("module {file_path}"),
-        ],
-    )?;
+        ])?;
 
     let module_qname = file_path
         .trim_end_matches(".tsx")
@@ -376,12 +376,12 @@ fn record_call_ref(
             .iter()
             .rev()
             .find_map(|c| c.as_deref());
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO unresolved_refs
              (src_id, raw_symbol, kind, file_path, line, enclosing_class)
              VALUES (?1, ?2, 'calls', ?3, ?4, ?5)",
-            params![src_id, raw_symbol, file_path, line, enclosing_class],
-        )?;
+        )?
+        .execute(params![src_id, raw_symbol, file_path, line, enclosing_class])?;
     }
     Ok(())
 }
@@ -419,12 +419,12 @@ fn extract_import_statement(
                 // Default import: `import Foo from './foo'`
                 "identifier" => {
                     let name = node_text(clause_item, source);
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO imports
                          (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                          VALUES (?1, ?2, ?3, ?3, 0, 0, ?4)",
-                        params![file_path, module_path, name, line],
-                    )?;
+                    )?
+                    .execute(params![file_path, module_path, name, line])?;
                     inserted_any = true;
                 }
                 // Namespace import: `import * as ns from './foo'`
@@ -433,12 +433,12 @@ fn extract_import_statement(
                         .named_child(0)
                         .map(|n| node_text(n, source))
                         .filter(|s| !s.is_empty());
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO imports
                          (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                          VALUES (?1, ?2, NULL, ?3, 1, 0, ?4)",
-                        params![file_path, module_path, alias, line],
-                    )?;
+                    )?
+                    .execute(params![file_path, module_path, alias, line])?;
                     inserted_any = true;
                 }
                 // Named imports: `import { a, b as c } from './foo'`
@@ -457,12 +457,12 @@ fn extract_import_statement(
                         let alias = spec
                             .child_by_field_name("alias")
                             .map(|a| node_text(a, source));
-                        conn.execute(
+                        conn.prepare_cached(
                             "INSERT INTO imports
                              (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                              VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
-                            params![file_path, module_path, sym, alias, line],
-                        )?;
+                        )?
+                        .execute(params![file_path, module_path, sym, alias, line])?;
                         inserted_any = true;
                     }
                 }
@@ -473,12 +473,12 @@ fn extract_import_statement(
 
     // Side-effect import: `import './polyfill'`
     if !inserted_any {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO imports
              (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
              VALUES (?1, ?2, NULL, NULL, 0, 0, ?3)",
-            params![file_path, module_path, line],
-        )?;
+        )?
+        .execute(params![file_path, module_path, line])?;
     }
 
     Ok(())
@@ -522,12 +522,12 @@ fn extract_reexport_statement(
                     let alias = spec
                         .child_by_field_name("alias")
                         .map(|a| node_text(a, source));
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO imports
                          (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                          VALUES (?1, ?2, ?3, ?4, 0, 1, ?5)",
-                        params![file_path, module_path, sym, alias, line],
-                    )?;
+                    )?
+                    .execute(params![file_path, module_path, sym, alias, line])?;
                     inserted_any = true;
                 }
             }
@@ -536,12 +536,12 @@ fn extract_reexport_statement(
                     .named_child(0)
                     .map(|n| node_text(n, source))
                     .filter(|s| !s.is_empty());
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO imports
                      (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
                      VALUES (?1, ?2, NULL, ?3, 1, 1, ?4)",
-                    params![file_path, module_path, alias, line],
-                )?;
+                )?
+                .execute(params![file_path, module_path, alias, line])?;
                 inserted_any = true;
             }
             _ => {}
@@ -550,12 +550,12 @@ fn extract_reexport_statement(
 
     // `export * from './foo'` has no export_clause / namespace_export
     if !inserted_any {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO imports
              (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
              VALUES (?1, ?2, NULL, NULL, 1, 1, ?3)",
-            params![file_path, module_path, line],
-        )?;
+        )?
+        .execute(params![file_path, module_path, line])?;
     }
 
     Ok(())
@@ -589,12 +589,12 @@ fn extract_class_heritage(
                     let raw = node_text(target, source);
                     let base_name = raw.split('<').next().unwrap_or("").trim();
                     if !base_name.is_empty() {
-                        conn.execute(
+                        conn.prepare_cached(
                             "INSERT INTO unresolved_refs
                              (src_id, raw_symbol, kind, file_path, line, enclosing_class)
                              VALUES (?1, ?2, 'inherits', ?3, ?4, NULL)",
-                            params![class_id, base_name, file_path, line],
-                        )?;
+                        )?
+                        .execute(params![class_id, base_name, file_path, line])?;
                     }
                 }
             }
@@ -617,25 +617,25 @@ fn insert_node(
     sig: &str,
     doc: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO nodes (
             id, kind, name, qualified_name, file_path,
             start_line, end_line, start_byte, end_byte,
             kb_l0_sig, kb_l1_contract
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
+    )?
+    .execute(params![
             id, kind, name, qname, file_path,
             start_line, end_line,
             node.start_byte() as i64,
             node.end_byte() as i64,
             sig, doc,
-        ],
-    )?;
-    conn.execute(
+        ])?;
+    conn.prepare_cached(
         "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, name, qname, sig, doc],
-    )?;
+    )?
+    .execute(params![id, name, qname, sig, doc])?;
     Ok(())
 }
 
