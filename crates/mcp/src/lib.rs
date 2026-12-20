@@ -27,6 +27,10 @@ pub struct SliceParams {
     /// Multiple target node IDs for one deduplicated, shared-budget bundle
     #[serde(default)]
     pub node_ids: Option<Vec<String>>,
+    /// Append config/manifest refs (asset_refs) belonging to the target files
+    /// within a small sub-budget, after the semantic subgraph is packed.
+    #[serde(default)]
+    pub include_configs: bool,
     #[serde(default = "default_budget")]
     pub budget: usize,
     #[serde(default = "default_hops")]
@@ -169,6 +173,10 @@ impl VerigraphServer {
                 repo_root.display(),
                 db_path.display()
             );
+        } else if let Err(error) = slicer::schema::migrate_db(&conn) {
+            // Older databases may predate edges.is_semantic / asset_refs; slice
+            // and trace tools query those columns, so migrate before serving.
+            eprintln!("[verigraph] schema migration failed: {error}");
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -203,9 +211,15 @@ impl VerigraphServer {
                 None,
             ));
         }
-        let slice =
-            slicer::slice_multi(&conn, &self.repo_root, &targets, params.budget, params.hops, false)
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let slice = slicer::slice_multi(
+            &conn,
+            &self.repo_root,
+            &targets,
+            params.budget,
+            params.hops,
+            params.include_configs,
+        )
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             slice.to_markdown(),
         )]))

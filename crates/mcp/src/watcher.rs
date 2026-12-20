@@ -12,17 +12,25 @@ use rusqlite::Connection;
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 
 fn is_watchable_file(path: &Path) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str());
-    if !matches!(ext, Some("py" | "ts" | "tsx")) {
-        return false;
-    }
     let s = path.to_string_lossy();
-    !(s.contains("/.git/")
+    if s.contains("/.git/")
         || s.contains("/__pycache__/")
         || s.contains("/.venv/")
         || s.contains("/venv/")
         || s.contains("/node_modules/")
-        || s.contains("/target/"))
+        || s.contains("/target/")
+    {
+        return false;
+    }
+    let ext = path.extension().and_then(|e| e.to_str());
+    if matches!(ext, Some("py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs")) {
+        return true;
+    }
+    // Manifest/config files indexed into asset_refs also need re-index on save.
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile")
+    )
 }
 
 /// Spawns a background file watcher that keeps the SQLite graph fresh.

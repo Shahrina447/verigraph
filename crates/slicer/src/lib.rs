@@ -3,7 +3,7 @@ pub mod schema;
 
 use anyhow::Result;
 use budget::{ContextSlice, SlicedNode, ZoomLevel, estimate_tokens};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -32,9 +32,10 @@ pub fn slice_context(
     target_id: &str,
     budget_tokens: usize,
     max_hops: usize,
+    include_configs: bool,
 ) -> Result<ContextSlice> {
     let target_ids = [target_id.to_string()];
-    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops, false)
+    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops, include_configs)
 }
 
 pub type SliceBundle = ContextSlice;
@@ -185,65 +186,76 @@ pub fn slice_multi(
 
     let primary_target = target_ids.first().cloned().unwrap_or_default();
 
-    // include_configs sub-budget: append top-5 asset_refs (max 200 tokens)
-    // so config context never crowds out the core call graph.
+    // include_configs sub-budget: append up to 5 asset_refs (max 200 tokens)
+    // belonging to the target nodes' own files, so config context never
+    // crowds out the core call graph and never leaks unrelated repo config.
     if include_configs {
         const CONFIG_MAX_TOKENS: usize = 200;
         const CONFIG_MAX_REFS: usize = 5;
 
-        // Find source files of all target nodes
+        // Source files of all target nodes (deduplicated).
         let target_files: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT file_path FROM nodes WHERE id = ?1",
-            )?;
-            let mut files = Vec::new();
+            let mut stmt = conn.prepare("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
+            let mut files: Vec<String> = Vec::new();
             for tid in target_ids {
-                if let Ok(fp) = stmt.query_row(params![tid], |r| r.get::<_, String>(0)) {
-                    files.push(fp);
+                if let Ok(file_path) = stmt.query_row(params![tid], |r| r.get::<_, String>(0)) {
+                    if !files.contains(&file_path) {
+                        files.push(file_path);
+                    }
                 }
             }
             files
         };
 
-        let mut config_tokens = 0usize;
-        let mut config_count = 0usize;
+        if !target_files.is_empty() {
+            let placeholders = vec!["?"; target_files.len()].join(", ");
+            let sql = format!(
+                "SELECT src_file, ref_kind, ref_key, dst_file FROM asset_refs
+                 WHERE src_file IN ({placeholders})
+                    OR src_file NOT LIKE '%/%'
+                 ORDER BY ref_kind, ref_key
+                 LIMIT 50"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let refs: Vec<(String, String, String, Option<String>)> = stmt
+                .query_map(params_from_iter(target_files.iter().cloned()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
 
-        // Pull asset_refs whose src_file is in the same repo root neighborhood
-        let mut stmt = conn.prepare(
-            "SELECT src_file, ref_kind, ref_key, dst_file FROM asset_refs
-             ORDER BY src_file, ref_kind, ref_key
-             LIMIT 50",
-        )?;
-        let refs: Vec<(String, String, String, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        for (src_file, ref_kind, ref_key, dst_file) in refs {
-            if config_count >= CONFIG_MAX_REFS { break; }
-            let content = match dst_file.as_deref() {
-                Some(dst) => format!("[{ref_kind}] {ref_key} → {dst}  ({src_file})"),
-                None      => format!("[{ref_kind}] {ref_key}  ({src_file})"),
-            };
-            let t = estimate_tokens(&content);
-            if config_tokens + t > CONFIG_MAX_TOKENS { break; }
-            config_tokens += t;
-            config_count += 1;
-            nodes.push(SlicedNode {
-                id: format!("asset_ref::{src_file}::{ref_kind}::{ref_key}"),
-                kind: "config".to_string(),
-                qualified_name: ref_key.clone(),
-                file_path: src_file,
-                start_line: 0,
-                end_line: 0,
-                hop: max_hops + 1,
-                direction: "config".to_string(),
-                zoom: ZoomLevel::L0,
-                tokens: t,
-                content,
-            });
+            let mut config_tokens = 0usize;
+            let mut config_count = 0usize;
+            for (src_file, ref_kind, ref_key, dst_file) in refs {
+                if config_count >= CONFIG_MAX_REFS {
+                    break;
+                }
+                let content = match dst_file.as_deref() {
+                    Some(dst) => format!("[{ref_kind}] {ref_key} → {dst}  ({src_file})"),
+                    None => format!("[{ref_kind}] {ref_key}  ({src_file})"),
+                };
+                let t = estimate_tokens(&content);
+                if config_tokens + t > CONFIG_MAX_TOKENS {
+                    break;
+                }
+                config_tokens += t;
+                config_count += 1;
+                nodes.push(SlicedNode {
+                    id: format!("asset_ref::{src_file}::{ref_kind}::{ref_key}"),
+                    kind: "config".to_string(),
+                    qualified_name: ref_key.clone(),
+                    file_path: src_file,
+                    start_line: 0,
+                    end_line: 0,
+                    hop: max_hops + 1,
+                    direction: "config".to_string(),
+                    zoom: ZoomLevel::L0,
+                    tokens: t,
+                    content,
+                });
+            }
+            used_tokens += config_tokens;
         }
-        used_tokens += config_tokens;
     }
 
     Ok(ContextSlice {

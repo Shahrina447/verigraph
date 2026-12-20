@@ -85,6 +85,9 @@ enum Commands {
         /// Output JSON instead of Markdown
         #[arg(long)]
         json: bool,
+        /// Append config/manifest refs for the target file within a small sub-budget
+        #[arg(long, default_value_t = false)]
+        include_configs: bool,
     },
     /// Build local embeddings for semantic hybrid search.
     /// backend "fastembed" runs a quantized 384-dim ONNX model in-process;
@@ -169,6 +172,7 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     );
     let conn = Connection::open(&db_path)?;
     indexer::init_schema(&conn)?;
+    indexer::migrate_db(&conn)?;
     let stats = indexer::index_repository(&conn, &repo_abs)?;
     resolver::resolve_edges_with_repo(&conn, Some(&repo_abs))?;
     slicer::schema::refresh_call_counts(&conn)?;
@@ -346,6 +350,9 @@ fn main() -> Result<()> {
             let imports: i64 = conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
             let unresolved: i64 =
                 conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
+            let asset_refs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM asset_refs", [], |r| r.get(0))
+                .unwrap_or(0);
 
             println!("Database: {}", db.display());
             println!("  files      : {files}");
@@ -353,6 +360,7 @@ fn main() -> Result<()> {
             println!("  edges      : {edges}");
             println!("  imports    : {imports}");
             println!("  unresolved : {unresolved}");
+            println!("  asset_refs : {asset_refs}");
 
             let mut stmt =
                 conn.prepare("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY kind")?;
@@ -374,15 +382,20 @@ fn main() -> Result<()> {
             }
         }
         Commands::Serve { db, repo, scip, watch } => {
-            if let Some(scip_path) = scip {
+            // Older databases may predate edges.is_semantic / asset_refs; the
+            // slice and trace tools query those columns, so migrate first.
+            {
                 let conn = Connection::open(&db)?;
-                let s_stats = resolver::resolve_with_scip(&conn, &scip_path)?;
-                eprintln!(
-                    "[verigraph] SCIP fallback: calls={} | imports={} | inherits={}",
-                    s_stats.scip_resolved_calls,
-                    s_stats.scip_resolved_imports,
-                    s_stats.scip_resolved_inherits
-                );
+                indexer::migrate_db(&conn)?;
+                if let Some(scip_path) = scip {
+                    let s_stats = resolver::resolve_with_scip(&conn, &scip_path)?;
+                    eprintln!(
+                        "[verigraph] SCIP fallback: calls={} | imports={} | inherits={}",
+                        s_stats.scip_resolved_calls,
+                        s_stats.scip_resolved_imports,
+                        s_stats.scip_resolved_inherits
+                    );
+                }
             }
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(mcp::run_stdio(db, repo, watch))?;
@@ -399,9 +412,12 @@ fn main() -> Result<()> {
             budget,
             hops,
             json,
+            include_configs,
         } => {
             let conn = Connection::open(&db)?;
-            let slice = slicer::slice_context(&conn, &repo, &node_id, budget, hops)?;
+            indexer::migrate_db(&conn)?;
+            let slice =
+                slicer::slice_context(&conn, &repo, &node_id, budget, hops, include_configs)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&slice)?);
             } else {

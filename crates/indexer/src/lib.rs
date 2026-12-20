@@ -138,7 +138,6 @@ fn index_file_inner(
 
     // Manifest files (Cargo.toml, pyproject.toml, package.json, Dockerfile)
     // go into asset_refs only — never the semantic call graph.
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     if manifest::is_manifest(rel_path) {
         let full_path = repo_root.join(rel_path);
         if !full_path.exists() { return Ok(false); }
@@ -408,7 +407,8 @@ def run():
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(stats.indexed, 1);
         assert_eq!(foreign_keys, 1);
-        assert_eq!(index_count, 7);
+        // Seven core indexes plus idx_asset_refs_src from the config layer.
+        assert_eq!(index_count, 8);
         assert_eq!(violation_count, 0);
     }
 
@@ -511,7 +511,9 @@ export function run() {
             )
             .unwrap();
         assert_eq!(foreign_keys, 1);
-        assert_eq!(index_count, 7);
+        // Seven core indexes plus idx_asset_refs_src; the bulk path drops and
+        // recreates only the seven, leaving the asset index untouched.
+        assert_eq!(index_count, 8);
         assert_eq!(violations, 0);
 
         let rerun = index_repository(&conn, &root).unwrap();
