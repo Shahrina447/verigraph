@@ -33,6 +33,7 @@ rows = conn.execute("""
     FROM edges e
     JOIN nodes s ON s.id = e.src_id
     JOIN nodes d ON d.id = e.dst_id
+    WHERE e.is_semantic = 1
 """).fetchall()
 
 rel_map = {

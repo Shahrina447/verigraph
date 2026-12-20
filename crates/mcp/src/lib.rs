@@ -204,7 +204,7 @@ impl VerigraphServer {
             ));
         }
         let slice =
-            slicer::slice_multi(&conn, &self.repo_root, &targets, params.budget, params.hops)
+            slicer::slice_multi(&conn, &self.repo_root, &targets, params.budget, params.hops, false)
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             slice.to_markdown(),
@@ -678,11 +678,11 @@ fn trace_direction(
         let sql = if direction == "inbound" {
             "SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.src_id
-             WHERE e.dst_id = ?1 AND e.kind = 'calls'"
+             WHERE e.dst_id = ?1 AND e.kind = 'calls' AND e.is_semantic = 1"
         } else {
             "SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.dst_id
-             WHERE e.src_id = ?1 AND e.kind = 'calls'"
+             WHERE e.src_id = ?1 AND e.kind = 'calls' AND e.is_semantic = 1"
         };
 
         let mut stmt = conn.prepare(sql)?;

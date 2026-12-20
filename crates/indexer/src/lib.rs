@@ -1,8 +1,11 @@
 pub mod python;
 pub mod typescript;
+pub mod manifest;
+pub mod rust_lang;
 mod parallel;
 
 pub use slicer::schema::init_db as init_schema;
+pub use slicer::schema::migrate_db;
 
 use anyhow::{anyhow, Result};
 use ignore::WalkBuilder;
@@ -65,12 +68,23 @@ impl LanguageParser for TsxParser {
     }
 }
 
+/// Built-in Rust (`.rs`) parser wrapper.
+pub struct RustParser;
+impl LanguageParser for RustParser {
+    fn extension(&self) -> &'static str { "rs" }
+    fn language(&self) -> &'static str { "rust" }
+    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
+        rust_lang::parse_rust_file(conn, rel_path, source)
+    }
+}
+
 /// Route a file extension (without leading dot) to its registered `LanguageParser`.
 pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
     match ext {
-        "py" => Some(Box::new(PythonParser)),
-        "ts" => Some(Box::new(TypeScriptParser)),
+        "py"  => Some(Box::new(PythonParser)),
+        "ts"  => Some(Box::new(TypeScriptParser)),
         "tsx" => Some(Box::new(TsxParser)),
+        "rs"  => Some(Box::new(RustParser)),
         _ => None,
     }
 }
@@ -99,6 +113,35 @@ fn index_file_inner(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
+
+    // Manifest files (Cargo.toml, pyproject.toml, package.json, Dockerfile)
+    // go into asset_refs only — never the semantic call graph.
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if manifest::is_manifest(rel_path) {
+        let full_path = repo_root.join(rel_path);
+        if !full_path.exists() { return Ok(false); }
+        let bytes = fs::read(&full_path)?;
+        let hash = format!("{:016x}", xxh3_64(&bytes));
+        // Check if unchanged
+        let existing: Option<String> = conn
+            .prepare_cached("SELECT content_hash FROM files WHERE file_path = ?1")?
+            .query_row(params![rel_path], |row| row.get(0))
+            .optional()?;
+        if existing.as_deref() == Some(&hash) { return Ok(false); }
+        // Clear stale asset_refs for this file
+        conn.prepare_cached("DELETE FROM asset_refs WHERE src_file = ?1")?
+            .execute(params![rel_path])?;
+        conn.prepare_cached("DELETE FROM files WHERE file_path = ?1")?
+            .execute(params![rel_path])?;
+        conn.prepare_cached(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES (?1, ?2, 'config', ?3, ?4)",
+        )?.execute(params![rel_path, hash, bytes.len() as i64, now])?;
+        manifest::parse_manifest(conn, rel_path, &bytes)?;
+        return Ok(true);
+    }
+
+    // Drop unknown extensions (non-manifest, non-code)
     let Some(parser) = parser_for_extension(ext) else {
         return Ok(false);
     };
@@ -156,19 +199,16 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
     let mut candidates = Vec::new();
     for entry in WalkBuilder::new(repo_root).build().flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
+        if !path.is_file() { continue; }
+        let rel = path
+            .strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if parser_for_extension(ext).is_none() {
-            continue;
+        if parser_for_extension(ext).is_some() || manifest::is_manifest(&rel) {
+            candidates.push(rel);
         }
-        candidates.push(
-            path.strip_prefix(repo_root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
     }
     Ok(candidates)
 }

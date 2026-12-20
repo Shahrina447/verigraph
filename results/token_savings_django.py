@@ -12,8 +12,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-REPO   = Path("../django")
-DB     = Path("../django/.verigraph/django.db")
+REPO   = Path.home() / "codegraph-bench/repos/django"
+DB     = Path(__file__).resolve().parent.parent / "django.db"
 BUDGET = 1200
 
 def est_tokens(text: str) -> int:
@@ -60,8 +60,9 @@ for node_id, rel_path, deg in targets:
     )
 
     # 2. Verigraph slice
+    verigraph_bin = Path(__file__).resolve().parent.parent / "target/release/verigraph"
     out = subprocess.check_output([
-        "cargo", "run", "--quiet", "--bin", "verigraph", "--",
+        str(verigraph_bin),
         "slice", node_id,
         "--repo", str(REPO),
         "--db", str(DB),

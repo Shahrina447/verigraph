@@ -61,11 +61,12 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS edges (
             src_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
             dst_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-            kind            TEXT NOT NULL,      -- 'calls', 'imports', 'inherits', 'tested_by', 'reads_env'
+            kind            TEXT NOT NULL,
             call_line       INTEGER,
             call_expr       TEXT,
-            confidence      REAL NOT NULL,      -- 1.0 = SCIP/LSP, 0.9 = scope-strict AST
-            source_tier     TEXT NOT NULL,      -- 'ast_scope', 'scip', 'lsp'
+            confidence      REAL NOT NULL,
+            source_tier     TEXT NOT NULL,
+            is_semantic     INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (src_id, dst_id, kind)
         );
 
@@ -129,7 +130,33 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Call after Pass 2 (edge resolution) to refresh inbound/outbound call counts.
+/// Apply any pending schema migrations on an existing database.
+/// Safe to call on a fresh DB (all ALTER TABLE are no-ops if column already exists).
+pub fn migrate_db(conn: &Connection) -> Result<()> {
+    // Add is_semantic column if missing (schema v2)
+    let has_is_semantic: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('edges') WHERE name = 'is_semantic'")?
+        .exists([])?;
+    if !has_is_semantic {
+        conn.execute_batch(
+            "ALTER TABLE edges ADD COLUMN is_semantic INTEGER NOT NULL DEFAULT 1;
+             CREATE INDEX IF NOT EXISTS idx_edges_semantic ON edges(is_semantic, kind);",
+        )?;
+    }
+    // Add asset_refs table if missing
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS asset_refs (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_file TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            dst_file TEXT,
+            ref_kind TEXT NOT NULL,
+            ref_key  TEXT,
+            line     INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file);",
+    )?;
+    Ok(())
+}
 pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -149,4 +176,13 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
         ",
     )?;
     Ok(())
+}
+
+/// Semantic edge kinds — the only kinds that count toward B1 accuracy scoring.
+/// Non-code edges ('references', 'configures') must NOT use these kinds.
+pub const SEMANTIC_KINDS: &[&str] = &["calls", "imports", "inherits", "symbol_import"];
+
+/// Returns true if the given edge kind is semantic (participates in B1 scoring).
+pub fn is_semantic_kind(kind: &str) -> bool {
+    SEMANTIC_KINDS.contains(&kind)
 }

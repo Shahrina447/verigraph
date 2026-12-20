@@ -34,18 +34,20 @@ pub fn slice_context(
     max_hops: usize,
 ) -> Result<ContextSlice> {
     let target_ids = [target_id.to_string()];
-    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops)
+    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops, false)
 }
 
 pub type SliceBundle = ContextSlice;
 
 /// Build one deduplicated, shared-budget context bundle from multiple target nodes.
+/// Set `include_configs = true` to pull config/doc nodes into the slice.
 pub fn slice_multi(
     conn: &Connection,
     repo_root: &Path,
     target_ids: &[String],
     budget_tokens: usize,
     max_hops: usize,
+    include_configs: bool,
 ) -> Result<SliceBundle> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize, String)> = VecDeque::new();
@@ -68,8 +70,13 @@ pub fn slice_multi(
             continue;
         }
 
-        // Outgoing: callees / parents / imports
-        let mut out_stmt = conn.prepare("SELECT dst_id, kind FROM edges WHERE src_id = ?1")?;
+        // Outgoing: callees / parents / imports — semantic edges only by default
+        let out_sql = if include_configs {
+            "SELECT dst_id, kind FROM edges WHERE src_id = ?1"
+        } else {
+            "SELECT dst_id, kind FROM edges WHERE src_id = ?1 AND is_semantic = 1"
+        };
+        let mut out_stmt = conn.prepare(out_sql)?;
         let out_edges: Vec<(String, String)> = out_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -85,10 +92,13 @@ pub fn slice_multi(
             }
         }
 
-        // Incoming: callers / subclasses
-        let mut in_stmt = conn.prepare(
-            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ('calls', 'inherits')",
-        )?;
+        // Incoming: callers / subclasses — semantic edges only by default
+        let in_sql = if include_configs {
+            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ('calls', 'inherits')"
+        } else {
+            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ('calls', 'inherits') AND is_semantic = 1"
+        };
+        let mut in_stmt = conn.prepare(in_sql)?;
         let in_edges: Vec<(String, String)> = in_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -285,6 +295,7 @@ mod tests {
             &["mod.py::first".to_string(), "mod.py::second".to_string()],
             1000,
             2,
+            false,
         )
         .unwrap();
 

@@ -249,6 +249,7 @@ fn main() -> Result<()> {
 
             let conn = Connection::open(&db)?;
             indexer::init_schema(&conn)?;
+            indexer::migrate_db(&conn)?;
 
             // Pass 1: Extract files, nodes, imports, and unresolved_refs
             let index_started = std::time::Instant::now();
