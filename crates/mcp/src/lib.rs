@@ -39,7 +39,7 @@ pub struct SliceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct VerifyParams {
-    /// Relative path to the edited Python file inside the repository
+    /// Relative path to the edited source file inside the repository
     pub file_path: String,
 }
 
@@ -189,7 +189,7 @@ impl VerigraphServer {
     // Tool 1: slice context (existing)
     // -----------------------------------------------------------------------
     #[tool(
-        description = "Return a token-budgeted 3-level zoom (L0/L1/L2) subgraph context slice around a Python symbol node."
+        description = "Return a token-budgeted 3-level zoom (L0/L1/L2) subgraph context slice around a Python, TypeScript, JavaScript/JSX, or Rust symbol node."
     )]
     async fn verigraph_slice_context(
         &self,
@@ -464,7 +464,7 @@ impl VerigraphServer {
     // Tool 6: reindex a single file on-the-fly
     // -----------------------------------------------------------------------
     #[tool(
-        description = "Re-index a single Python file after an edit, updating the code graph without a full repo scan. Run this after saving a file to keep the graph current."
+        description = "Re-index a single indexed source file (Python, TS/TSX, JS/JSX, Rust, or manifest) after an edit, updating the code graph without a full repo scan. Run this after saving a file to keep the graph current."
     )]
     async fn verigraph_reindex_file(
         &self,
@@ -515,6 +515,11 @@ impl VerigraphServer {
               AND (?2 = 0 OR (
                   n.file_path NOT LIKE '%tests/%'
                   AND n.file_path NOT LIKE '%test\\_%' ESCAPE '\\'
+                  AND n.file_path NOT LIKE '%__tests__/%'
+                  AND n.file_path NOT LIKE '%.test.%'
+                  AND n.file_path NOT LIKE '%.spec.%'
+                  AND n.file_path NOT LIKE '%/bench/%'
+                  AND n.file_path NOT LIKE '%/benchmark/%'
               ))
               AND NOT EXISTS (
                   SELECT 1 FROM edges e

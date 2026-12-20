@@ -9,22 +9,39 @@ pub fn parse_typescript_file(
     source: &[u8],
     is_tsx: bool,
 ) -> Result<()> {
-    let mut parser = Parser::new();
     let language: Language = if is_tsx {
         tree_sitter_typescript::LANGUAGE_TSX.into()
     } else {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
     };
+    parse_module_file(conn, file_path, source, language)
+}
+/// Parse a plain JavaScript or JSX source file with the dedicated
+/// tree-sitter-javascript grammar (it covers JSX syntax natively, so
+/// `.js`/`.mjs`/`.cjs` and `.jsx` all route here).
+pub fn parse_javascript_file(
+    conn: &Connection,
+    file_path: &str,
+    source: &[u8],
+) -> Result<()> {
+    parse_module_file(conn, file_path, source, tree_sitter_javascript::LANGUAGE.into())
+}
+/// Shared TS/JS module walker: inserts the file node and walks declarations,
+/// imports/re-exports, heritage, calls, and receiver-type bindings.
+fn parse_module_file(
+    conn: &Connection,
+    file_path: &str,
+    source: &[u8],
+    language: Language,
+) -> Result<()> {
+    let mut parser = Parser::new();
     parser.set_language(&language)?;
-
     let Some(tree) = parser.parse(source, None) else {
         return Ok(());
     };
-
     let root = tree.root_node();
     let file_node_id = format!("file::{file_path}");
     let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
-
     conn.prepare_cached(
         "INSERT INTO nodes (
             id, kind, name, qualified_name, file_path,
@@ -54,6 +71,10 @@ pub fn parse_typescript_file(
     let module_qname = file_path
         .trim_end_matches(".tsx")
         .trim_end_matches(".ts")
+        .trim_end_matches(".jsx")
+        .trim_end_matches(".js")
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".cjs")
         .replace('/', ".");
 
     let mut scope_stack: Vec<String> = vec![file_node_id];

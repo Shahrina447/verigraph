@@ -68,23 +68,23 @@ impl LanguageParser for TsxParser {
     }
 }
 
-/// Built-in JavaScript (`.js`, `.mjs`) parser — reuses the TypeScript grammar.
+/// Built-in JavaScript (`.js`, `.mjs`, `.cjs`) parser — dedicated JS grammar.
 pub struct JavaScriptParser;
 impl LanguageParser for JavaScriptParser {
     fn extension(&self) -> &'static str { "js" }
     fn language(&self) -> &'static str { "javascript" }
     fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_typescript_file(conn, rel_path, source, false)
+        typescript::parse_javascript_file(conn, rel_path, source)
     }
 }
 
-/// Built-in JSX (`.jsx`) parser.
+/// Built-in JSX (`.jsx`) parser — the JavaScript grammar covers JSX natively.
 pub struct JsxParser;
 impl LanguageParser for JsxParser {
     fn extension(&self) -> &'static str { "jsx" }
     fn language(&self) -> &'static str { "jsx" }
     fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_typescript_file(conn, rel_path, source, true)
+        typescript::parse_javascript_file(conn, rel_path, source)
     }
 }
 
@@ -445,6 +445,112 @@ export function run() {
     }
 
     #[test]
+    fn javascript_receiver_type_inference_and_calls() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.js', 'h1', 'javascript', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        let src = b"\
+class UserService {
+  getUser(id) { return id; }
+}
+export function run() {
+  const svc = new UserService();
+  svc.getUser('1');
+  helper();
+}
+function helper() { return 2; }
+";
+        typescript::parse_javascript_file(&conn, "a.js", src).unwrap();
+
+        let classes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'class' AND name = 'UserService'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let funcs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'func' AND name IN ('run', 'helper', 'getUser')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT raw_symbol FROM unresolved_refs WHERE src_id = 'a.js::run' AND line = 6",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(classes, 1);
+        assert_eq!(funcs, 3);
+        assert_eq!(raw, "UserService.getUser");
+    }
+
+    #[test]
+    fn jsx_file_parses_with_javascript_grammar() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.jsx', 'h1', 'jsx', 100, 0)",
+            [],
+        )
+        .unwrap();
+
+        let src = b"\
+import { render } from './dom.js';
+
+export function Card({ title }) {
+  return <section>{title}</section>;
+}
+
+render(<Card title=\"x\" />);
+";
+        typescript::parse_javascript_file(&conn, "a.jsx", src).unwrap();
+
+        let file_node: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE id = 'file::a.jsx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let funcs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE file_path = 'a.jsx' AND kind = 'func'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let import_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM imports WHERE file_path = 'a.jsx' AND symbol_name = 'render'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let call_refs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE file_path = 'a.jsx' AND kind = 'calls'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(file_node, 1);
+        assert_eq!(funcs, 1);
+        assert_eq!(import_rows, 1);
+        assert!(call_refs >= 1, "expected call refs from JSX render call");
+    }
+
+    #[test]
     fn parallel_index_preserves_rows_fts_invariants_and_skips_unchanged() {
         let root = std::env::temp_dir().join(format!(
             "verigraph_parallel_index_{}_{}",
@@ -459,12 +565,13 @@ export function run() {
         fs::write(root.join("pkg/sub/b.py"), b"from ..a import beta\n\ndef gamma():\n    return beta()\n").unwrap();
         fs::write(root.join("pkg/c.ts"), b"class Svc { run() { return 1; } }\n").unwrap();
         fs::write(root.join("pkg/d.tsx"), b"export const handler = () => { return 2; };\n").unwrap();
+        fs::write(root.join("pkg/e.js"), b"import { h } from './d.tsx';\nexport function go() { return h(); }\n").unwrap();
 
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         let stats = index_repository(&conn, &root).unwrap();
 
-        assert_eq!(stats.indexed, 4);
+        assert_eq!(stats.indexed, 5);
         assert_eq!(stats.skipped, 0);
 
         let files: i64 = conn
@@ -487,8 +594,8 @@ export function run() {
             .query_row("SELECT COUNT(*) FROM imports", [], |row| row.get(0))
             .unwrap();
 
-        assert_eq!(files, 4);
-        assert!(symbol_nodes >= 4, "expected symbol nodes, got {symbol_nodes}");
+        assert_eq!(files, 5);
+        assert!(symbol_nodes >= 5, "expected symbol nodes, got {symbol_nodes}");
         assert!(refs >= 2, "expected unresolved refs, got {refs}");
         assert!(imports >= 1, "expected import rows, got {imports}");
         assert_eq!(fts_rows, symbol_nodes, "kb_fts must hold exactly one row per non-file node");
@@ -518,7 +625,7 @@ export function run() {
 
         let rerun = index_repository(&conn, &root).unwrap();
         assert_eq!(rerun.indexed, 0);
-        assert_eq!(rerun.skipped, 4);
+        assert_eq!(rerun.skipped, 5);
         let fts_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM kb_fts", [], |row| row.get(0))
             .unwrap();

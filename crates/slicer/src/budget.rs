@@ -81,10 +81,17 @@ impl ContextSlice {
                 ZoomLevel::L1 => "L1:contract",
                 ZoomLevel::L2 => "L2:source",
             };
-            let lang = if n.file_path.ends_with(".tsx") {
+            let lang = if n.file_path.ends_with(".tsx") || n.file_path.ends_with(".jsx") {
                 "tsx"
             } else if n.file_path.ends_with(".ts") {
                 "ts"
+            } else if n.file_path.ends_with(".js")
+                || n.file_path.ends_with(".mjs")
+                || n.file_path.ends_with(".cjs")
+            {
+                "js"
+            } else if n.file_path.ends_with(".rs") {
+                "rust"
             } else {
                 "python"
             };

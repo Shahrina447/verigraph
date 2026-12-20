@@ -483,14 +483,18 @@ fn resolve_module_symbol(
         return Ok(None);
     }
 
-    let is_ts = current_file.ends_with(".ts")
+    let is_module_style = current_file.ends_with(".ts")
         || current_file.ends_with(".tsx")
+        || current_file.ends_with(".js")
+        || current_file.ends_with(".jsx")
+        || current_file.ends_with(".mjs")
+        || current_file.ends_with(".cjs")
         || module_path.starts_with("./")
         || module_path.starts_with("../")
         || module_path.starts_with("@/")
         || module_path.contains('/');
 
-    let file_candidates: Vec<String> = if is_ts {
+    let file_candidates: Vec<String> = if is_module_style {
         let mut bases: Vec<String> = Vec::new();
 
         // 1. Check tsconfig.json compilerOptions.paths (e.g. "@/*" -> ["src/*"])
@@ -555,16 +559,29 @@ fn resolve_module_symbol(
             let rel_base = raw_base
                 .strip_suffix(".ts")
                 .or_else(|| raw_base.strip_suffix(".tsx"))
+                .or_else(|| raw_base.strip_suffix(".js"))
+                .or_else(|| raw_base.strip_suffix(".jsx"))
+                .or_else(|| raw_base.strip_suffix(".mjs"))
+                .or_else(|| raw_base.strip_suffix(".cjs"))
                 .unwrap_or(&raw_base);
             cands.push(format!("{rel_base}.ts"));
             cands.push(format!("{rel_base}.tsx"));
+            cands.push(format!("{rel_base}.js"));
+            cands.push(format!("{rel_base}.jsx"));
+            cands.push(format!("{rel_base}.mjs"));
             cands.push(format!("{rel_base}/index.ts"));
             cands.push(format!("{rel_base}/index.tsx"));
+            cands.push(format!("{rel_base}/index.js"));
+            cands.push(format!("{rel_base}/index.jsx"));
             if !rel_base.starts_with("src/") {
                 cands.push(format!("src/{rel_base}.ts"));
                 cands.push(format!("src/{rel_base}.tsx"));
+                cands.push(format!("src/{rel_base}.js"));
+                cands.push(format!("src/{rel_base}.jsx"));
                 cands.push(format!("src/{rel_base}/index.ts"));
                 cands.push(format!("src/{rel_base}/index.tsx"));
+                cands.push(format!("src/{rel_base}/index.js"));
+                cands.push(format!("src/{rel_base}/index.jsx"));
             }
         }
         cands
@@ -618,6 +635,8 @@ fn resolve_module_symbol(
             if cand.ends_with("__init__.py")
                 || cand.ends_with("index.ts")
                 || cand.ends_with("index.tsx")
+                || cand.ends_with("index.js")
+                || cand.ends_with("index.jsx")
             {
                 if let Some((next_mod, next_sym)) = conn
                     .prepare_cached(
