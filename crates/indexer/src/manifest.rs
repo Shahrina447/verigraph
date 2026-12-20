@@ -67,25 +67,53 @@ fn parse_pyproject_toml(conn: &Connection, file_path: &str, source: &[u8]) -> Re
 
     let mut in_deps = false;
     let mut in_scripts = false;
+    let mut in_dep_array = false; // handles `dependencies = [\n  "pkg",\n]` under [project]
+
     for line in text.lines() {
         let trimmed = line.trim();
+
+        // Section headers
         if trimmed.starts_with('[') {
-            in_deps = trimmed.contains("dependencies")
+            in_scripts = trimmed.contains("scripts") || trimmed.contains("entry");
+            // Reset dep tracking on new section
+            in_deps = (trimmed.contains("dependencies") || trimmed.contains("requires"))
                 && !trimmed.contains("optional")
-                && !trimmed.contains("dev");
-            in_scripts = trimmed.contains("scripts")
-                || trimmed.contains("entry");
+                && !trimmed.contains("build");
+            in_dep_array = false;
             continue;
         }
+
         if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
 
+        // `dependencies = [` inline under [project] (PEP 621)
+        if !in_dep_array && trimmed.starts_with("dependencies") && trimmed.contains('[') {
+            in_dep_array = true;
+            // Handle single-line: `dependencies = ["a", "b"]`
+            let content = trimmed.split('[').nth(1).unwrap_or("").trim_end_matches(']');
+            for item in content.split(',') {
+                let name = extract_dep_name(item);
+                if !name.is_empty() {
+                    insert_asset_ref(conn, file_path, "depends_on", name, None)?;
+                }
+            }
+            if trimmed.contains(']') { in_dep_array = false; }
+            continue;
+        }
+
+        // End of inline dep array
+        if in_dep_array {
+            if trimmed == "]" { in_dep_array = false; continue; }
+            let name = extract_dep_name(trimmed);
+            if !name.is_empty() {
+                insert_asset_ref(conn, file_path, "depends_on", name, None)?;
+            }
+            continue;
+        }
+
         if in_deps {
-            // Format: `"package>=1.0"` (array element) or `package = ">=1.0"` (table)
-            let dep = trimmed.trim_matches(|c| c == '"' || c == '\'').trim_end_matches(',');
-            // Extract just the package name (before any version specifier)
-            let name = dep.split(|c: char| c == '>' || c == '<' || c == '=' || c == '!')
-                .next().unwrap_or(dep).trim();
-            if !name.is_empty() && !name.starts_with('[') {
+            // Poetry/pdm table format: `package = ">=1.0"`
+            let name = extract_dep_name(trimmed);
+            if !name.is_empty() && !name.starts_with('[') && !name.starts_with('{') {
                 insert_asset_ref(conn, file_path, "depends_on", name, None)?;
             }
         } else if in_scripts {
@@ -97,6 +125,15 @@ fn parse_pyproject_toml(conn: &Connection, file_path: &str, source: &[u8]) -> Re
         }
     }
     Ok(())
+}
+
+fn extract_dep_name(s: &str) -> &str {
+    let s = s.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+    // Stop at any version specifier, extras bracket, or whitespace
+    s.split(|c: char| c == '>' || c == '<' || c == '=' || c == '!' || c == '[' || c == ' ' || c == ';')
+        .next()
+        .unwrap_or(s)
+        .trim()
 }
 
 // ---------------------------------------------------------------------------

@@ -86,6 +86,18 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path);
 
+        -- Non-code asset metadata: configs, manifests, Dockerfiles.
+        -- Completely isolated from the semantic call graph (never has is_semantic edges).
+        CREATE TABLE IF NOT EXISTS asset_refs (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_file TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            dst_file TEXT,
+            ref_kind TEXT NOT NULL,
+            ref_key  TEXT,
+            line     INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file);
+
         -- 7. Inbound / Outbound Convenience Views
         CREATE VIEW IF NOT EXISTS v_outbound_calls AS
         SELECT
@@ -143,7 +155,7 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_edges_semantic ON edges(is_semantic, kind);",
         )?;
     }
-    // Add asset_refs table if missing
+    // Add asset_refs table if missing (already in init_db for new DBs)
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS asset_refs (
             id       INTEGER PRIMARY KEY AUTOINCREMENT,

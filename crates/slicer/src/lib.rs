@@ -184,6 +184,68 @@ pub fn slice_multi(
     }
 
     let primary_target = target_ids.first().cloned().unwrap_or_default();
+
+    // include_configs sub-budget: append top-5 asset_refs (max 200 tokens)
+    // so config context never crowds out the core call graph.
+    if include_configs {
+        const CONFIG_MAX_TOKENS: usize = 200;
+        const CONFIG_MAX_REFS: usize = 5;
+
+        // Find source files of all target nodes
+        let target_files: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT file_path FROM nodes WHERE id = ?1",
+            )?;
+            let mut files = Vec::new();
+            for tid in target_ids {
+                if let Ok(fp) = stmt.query_row(params![tid], |r| r.get::<_, String>(0)) {
+                    files.push(fp);
+                }
+            }
+            files
+        };
+
+        let mut config_tokens = 0usize;
+        let mut config_count = 0usize;
+
+        // Pull asset_refs whose src_file is in the same repo root neighborhood
+        let mut stmt = conn.prepare(
+            "SELECT src_file, ref_kind, ref_key, dst_file FROM asset_refs
+             ORDER BY src_file, ref_kind, ref_key
+             LIMIT 50",
+        )?;
+        let refs: Vec<(String, String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        for (src_file, ref_kind, ref_key, dst_file) in refs {
+            if config_count >= CONFIG_MAX_REFS { break; }
+            let content = match dst_file.as_deref() {
+                Some(dst) => format!("[{ref_kind}] {ref_key} → {dst}  ({src_file})"),
+                None      => format!("[{ref_kind}] {ref_key}  ({src_file})"),
+            };
+            let t = estimate_tokens(&content);
+            if config_tokens + t > CONFIG_MAX_TOKENS { break; }
+            config_tokens += t;
+            config_count += 1;
+            nodes.push(SlicedNode {
+                id: format!("asset_ref::{src_file}::{ref_kind}::{ref_key}"),
+                kind: "config".to_string(),
+                qualified_name: ref_key.clone(),
+                file_path: src_file,
+                start_line: 0,
+                end_line: 0,
+                hop: max_hops + 1,
+                direction: "config".to_string(),
+                zoom: ZoomLevel::L0,
+                tokens: t,
+                content,
+            });
+        }
+        used_tokens += config_tokens;
+    }
+
     Ok(ContextSlice {
         target_id: primary_target,
         target_ids: target_ids.to_vec(),

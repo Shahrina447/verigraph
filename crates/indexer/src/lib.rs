@@ -68,6 +68,26 @@ impl LanguageParser for TsxParser {
     }
 }
 
+/// Built-in JavaScript (`.js`, `.mjs`) parser — reuses the TypeScript grammar.
+pub struct JavaScriptParser;
+impl LanguageParser for JavaScriptParser {
+    fn extension(&self) -> &'static str { "js" }
+    fn language(&self) -> &'static str { "javascript" }
+    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
+        typescript::parse_typescript_file(conn, rel_path, source, false)
+    }
+}
+
+/// Built-in JSX (`.jsx`) parser.
+pub struct JsxParser;
+impl LanguageParser for JsxParser {
+    fn extension(&self) -> &'static str { "jsx" }
+    fn language(&self) -> &'static str { "jsx" }
+    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
+        typescript::parse_typescript_file(conn, rel_path, source, true)
+    }
+}
+
 /// Built-in Rust (`.rs`) parser wrapper.
 pub struct RustParser;
 impl LanguageParser for RustParser {
@@ -84,6 +104,8 @@ pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
         "py"  => Some(Box::new(PythonParser)),
         "ts"  => Some(Box::new(TypeScriptParser)),
         "tsx" => Some(Box::new(TsxParser)),
+        "js" | "mjs" | "cjs" => Some(Box::new(JavaScriptParser)),
+        "jsx" => Some(Box::new(JsxParser)),
         "rs"  => Some(Box::new(RustParser)),
         _ => None,
     }

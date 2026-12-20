@@ -223,6 +223,25 @@ fn parse_chunk(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
+
+        // Handle manifest files (Cargo.toml, pyproject.toml, etc.) separately
+        if crate::manifest::is_manifest(rel_path) {
+            let bytes = std::fs::read(repo_root.join(rel_path))?;
+            let hash = format!("{:016x}", xxh3_64(&bytes));
+            if existing_hashes.get(rel_path).map(String::as_str) == Some(hash.as_str()) {
+                skipped += 1;
+                continue;
+            }
+            scratch.prepare_cached(
+                "INSERT OR REPLACE INTO files
+                 (file_path, content_hash, language, size_bytes, last_indexed_at)
+                 VALUES (?1, ?2, 'config', ?3, ?4)",
+            )?.execute(params![rel_path, hash, bytes.len() as i64, now])?;
+            crate::manifest::parse_manifest(&scratch, rel_path, &bytes)?;
+            files_indexed += 1;
+            continue;
+        }
+
         let Some(parser) = parser_for_extension(ext) else {
             continue;
         };
@@ -347,7 +366,12 @@ fn copy_scratch_group(conn: &Connection, group: &[&ScratchDb], now: i64) -> Resu
              INSERT INTO unresolved_refs
                  (src_id, raw_symbol, kind, file_path, line, enclosing_class)
              SELECT src_id, raw_symbol, kind, file_path, line, enclosing_class
-             FROM {alias}.unresolved_refs;",
+             FROM {alias}.unresolved_refs;
+
+             INSERT INTO asset_refs
+                 (src_file, dst_file, ref_kind, ref_key, line)
+             SELECT src_file, dst_file, ref_kind, ref_key, line
+             FROM {alias}.asset_refs;",
             alias = scratch.alias,
             now = now,
         ))?;
