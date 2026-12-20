@@ -425,12 +425,10 @@ fn insert_node(
             sig, doc,
         ],
     )?;
-    crate::execute_cached(
-        conn,
-        "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, name, qname, sig, doc],
-    )?;
+    // NOTE: kb_fts rows are derived from `nodes` by the index paths after
+    // parsing (see parallel::flush_bundle / index_file_inner), so duplicate
+    // definitions cannot produce duplicate FTS rows and parsing does no
+    // tokenizer work at all.
     Ok(())
 }
 

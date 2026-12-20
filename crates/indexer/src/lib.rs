@@ -1,5 +1,6 @@
 pub mod python;
 pub mod typescript;
+mod parallel;
 
 pub use slicer::schema::init_db as init_schema;
 
@@ -134,98 +135,70 @@ fn index_file_inner(
     )?
     .execute(params![rel_path, hash, parser.language(), bytes.len() as i64, now])?;
     parser.parse_file(conn, rel_path, &bytes)?;
+
+    // kb_fts is derived from `nodes` (parsers no longer write FTS rows), so
+    // duplicate definitions cannot produce duplicate FTS rows.
+    conn.prepare_cached(
+        "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
+    )?
+    .execute(params![rel_path])?;
+    conn.prepare_cached(
+        "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
+         SELECT id, name, qualified_name, kb_l0_sig, kb_l1_contract
+         FROM nodes WHERE file_path = ?1 AND kind != 'file'",
+    )?
+    .execute(params![rel_path])?;
     Ok(true)
 }
 
-pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStats> {
-    let clean_database: bool = conn.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM files)
-            AND NOT EXISTS (SELECT 1 FROM nodes)
-            AND NOT EXISTS (SELECT 1 FROM imports)
-            AND NOT EXISTS (SELECT 1 FROM edges)
-            AND NOT EXISTS (SELECT 1 FROM unresolved_refs)
-            AND NOT EXISTS (SELECT 1 FROM kb_fts)",
-        [],
-        |row| row.get(0),
-    )?;
-    if clean_database {
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-    }
-
-    let result = index_repository_inner(conn, repo_root, clean_database);
-    if clean_database {
-        if let Err(restore_error) = conn.execute_batch("PRAGMA foreign_keys = ON;") {
-            return match result {
-                Err(index_error) => Err(index_error.context(format!(
-                    "also failed to re-enable foreign keys after indexing: {restore_error}"
-                ))),
-                Ok(_) => Err(restore_error.into()),
-            };
+/// Collect repo-relative, forward-slash paths of all parseable source files.
+fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
+    let mut candidates = Vec::new();
+    for entry in WalkBuilder::new(repo_root).build().flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
         }
-        let stats = result?;
-        check_foreign_keys(conn)?;
-        return Ok(stats);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if parser_for_extension(ext).is_none() {
+            continue;
+        }
+        candidates.push(
+            path.strip_prefix(repo_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
     }
-
-    result
+    Ok(candidates)
 }
 
-fn index_repository_inner(
-    conn: &Connection,
-    repo_root: &Path,
-    bulk_load: bool,
-) -> Result<IndexStats> {
-    let mut stats = IndexStats { indexed: 0, skipped: 0 };
-    let tx = conn.unchecked_transaction()?;
-    if bulk_load {
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS idx_nodes_file;
-             DROP INDEX IF EXISTS idx_nodes_qname;
-             DROP INDEX IF EXISTS idx_imports_file;
-             DROP INDEX IF EXISTS idx_imports_symbol;
-             DROP INDEX IF EXISTS idx_edges_outbound;
-             DROP INDEX IF EXISTS idx_edges_inbound;
-             DROP INDEX IF EXISTS idx_unresolved_file;",
-        )?;
-    }
-
+pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStats> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
 
-    for entry in WalkBuilder::new(repo_root).build().flatten() {
-        let path = entry.path();
-        if !path.is_file() { continue; }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if parser_for_extension(ext).is_none() { continue; }
+    let candidates = collect_candidate_files(repo_root)?;
 
-        let rel_path = path
-            .strip_prefix(repo_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        match index_file_inner(&tx, repo_root, &rel_path, now)? {
-            true  => stats.indexed += 1,
-            false => stats.skipped += 1,
+    // Single-file (and empty) repositories keep the cheap serial path; the
+    // watcher's per-file reindex calls index_file directly.
+    if candidates.len() <= 1 {
+        let mut stats = IndexStats { indexed: 0, skipped: 0 };
+        let tx = conn.unchecked_transaction()?;
+        for rel_path in &candidates {
+            match index_file_inner(&tx, repo_root, rel_path, now)? {
+                true => stats.indexed += 1,
+                false => stats.skipped += 1,
+            }
         }
+        tx.commit()?;
+        return Ok(stats);
     }
 
-    if bulk_load {
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
-             CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name);
-             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_path);
-             CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name);
-             CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind);
-             CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind);
-             CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path);",
-        )?;
-    }
-
-    tx.commit()?;
-    Ok(stats)
+    // Multi-file repositories: parse chunks in parallel on rayon workers into
+    // private in-memory databases, then bulk-flush into one transaction.
+    parallel::index_parallel(conn, repo_root, candidates, now)
 }
 
 fn check_foreign_keys(conn: &Connection) -> Result<()> {
@@ -337,7 +310,7 @@ def run():
     }
 
     #[test]
-    fn clean_repository_bulk_index_restores_foreign_keys_and_indexes() {
+    fn single_file_index_restores_schema_state() {
         let root = std::env::temp_dir().join(format!(
             "verigraph_bulk_index_{}_{}",
             std::process::id(),
@@ -407,5 +380,86 @@ export function run() {
             )
             .unwrap();
         assert_eq!(raw, "UserService.getUser");
+    }
+
+    #[test]
+    fn parallel_index_preserves_rows_fts_invariants_and_skips_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "verigraph_parallel_index_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        fs::write(root.join("pkg/a.py"), b"def alpha():\n    return beta()\ndef beta():\n    return 1\n").unwrap();
+        fs::write(root.join("pkg/sub/b.py"), b"from ..a import beta\n\ndef gamma():\n    return beta()\n").unwrap();
+        fs::write(root.join("pkg/c.ts"), b"class Svc { run() { return 1; } }\n").unwrap();
+        fs::write(root.join("pkg/d.tsx"), b"export const handler = () => { return 2; };\n").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let stats = index_repository(&conn, &root).unwrap();
+
+        assert_eq!(stats.indexed, 4);
+        assert_eq!(stats.skipped, 0);
+
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        let symbol_nodes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind != 'file'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fts_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_fts", [], |row| row.get(0))
+            .unwrap();
+        let refs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM unresolved_refs", [], |row| row.get(0))
+            .unwrap();
+        let imports: i64 = conn
+            .query_row("SELECT COUNT(*) FROM imports", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(files, 4);
+        assert!(symbol_nodes >= 4, "expected symbol nodes, got {symbol_nodes}");
+        assert!(refs >= 2, "expected unresolved refs, got {refs}");
+        assert!(imports >= 1, "expected import rows, got {imports}");
+        assert_eq!(fts_rows, symbol_nodes, "kb_fts must hold exactly one row per non-file node");
+
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let violations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(index_count, 7);
+        assert_eq!(violations, 0);
+
+        let rerun = index_repository(&conn, &root).unwrap();
+        assert_eq!(rerun.indexed, 0);
+        assert_eq!(rerun.skipped, 4);
+        let fts_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_after, symbol_nodes);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -251,7 +251,13 @@ fn main() -> Result<()> {
             indexer::init_schema(&conn)?;
 
             // Pass 1: Extract files, nodes, imports, and unresolved_refs
+            let index_started = std::time::Instant::now();
             let stats = indexer::index_repository(&conn, &repo)?;
+            eprintln!(
+                "[verigraph-index] indexed {} files in {:.2}s",
+                stats.indexed,
+                index_started.elapsed().as_secs_f32()
+            );
             println!(
                 "Done! Indexed: {} | Skipped: {} -> {}",
                 stats.indexed,
@@ -259,15 +265,26 @@ fn main() -> Result<()> {
                 db.display()
             );
 
-            // Pass 1b: Scope-strict edge resolution (no global name guessing)
-            let r_stats = resolver::resolve_edges_with_repo(&conn, Some(&repo))?;
-            println!(
-                "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {}",
-                r_stats.resolved_calls,
-                r_stats.resolved_imports,
-                r_stats.resolved_inherits,
-                r_stats.dropped_external_or_ambiguous
-            );
+            // Pass 1b: Scope-strict edge resolution (no global name guessing).
+            // Skipped entirely when nothing changed — resolving an unchanged
+            // graph is pure wasted work (measured ~4s on django-scale DBs).
+            if stats.indexed == 0 {
+                println!("No changed files; skipped edge resolution");
+            } else {
+                let resolve_started = std::time::Instant::now();
+                let r_stats = resolver::resolve_edges_with_repo(&conn, Some(&repo))?;
+                eprintln!(
+                    "[verigraph-index] resolved edges in {:.2}s",
+                    resolve_started.elapsed().as_secs_f32()
+                );
+                println!(
+                    "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {}",
+                    r_stats.resolved_calls,
+                    r_stats.resolved_imports,
+                    r_stats.resolved_inherits,
+                    r_stats.dropped_external_or_ambiguous
+                );
+            }
 
             // Pass 2 (optional): Hybrid SCIP fallback for remaining unresolved_refs
             if let Some(scip_path) = scip {
