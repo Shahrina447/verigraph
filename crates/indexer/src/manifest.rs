@@ -1,16 +1,15 @@
 /// Manifest & config file parser → asset_refs only.
 ///
-/// Parses structured metadata from Cargo.toml, pyproject.toml, package.json,
-/// and Dockerfile. All rows go into `asset_refs` with `ref_kind` values:
-///   - 'depends_on'  : declared dependency name + version
-///   - 'entrypoint'  : scripts/entrypoints/CMD
+/// Parses structured metadata from Cargo.toml, pyproject.toml, requirements*.txt,
+/// package.json, and Dockerfile. All rows go into `asset_refs` with `ref_kind` values:
+///   - 'depends_on'  : declared dependency name + version/constraint
+///   - 'entrypoint'  : scripts/entrypoints/CMD/include directives
 ///   - 'base_image'  : Dockerfile FROM
 ///   - 'exposes_port': Dockerfile EXPOSE
 ///
 /// No semantic edges are emitted — manifests never touch the calls/imports/inherits pool.
 use anyhow::Result;
 use rusqlite::{params, Connection};
-
 /// Dispatch to the right parser based on filename.
 pub fn parse_manifest(conn: &Connection, file_path: &str, source: &[u8]) -> Result<bool> {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
@@ -19,15 +18,120 @@ pub fn parse_manifest(conn: &Connection, file_path: &str, source: &[u8]) -> Resu
         "pyproject.toml"   => parse_pyproject_toml(conn, file_path, source),
         "package.json"     => parse_package_json(conn, file_path, source),
         "Dockerfile"       => parse_dockerfile(conn, file_path, source),
+        _ if is_requirements_file(name) => parse_requirements_txt(conn, file_path, source),
         _                  => return Ok(false),
     }?;
     Ok(true)
 }
-
 /// Returns true if `file_path` is a manifest we handle.
 pub fn is_manifest(file_path: &str) -> bool {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
     matches!(name, "Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile")
+        || is_requirements_file(name)
+}
+
+/// `requirements.txt`, `requirements-dev.txt`, `requirements/*.txt`, … — the
+/// dependency manifests used by pip/virtualenv-managed Python projects that
+/// have no pyproject.toml.
+fn is_requirements_file(name: &str) -> bool {
+    name.starts_with("requirements") && name.ends_with(".txt")
+}
+
+// ---------------------------------------------------------------------------
+// requirements.txt (pip format)
+// ---------------------------------------------------------------------------
+
+/// Parse a pip requirements file: one requirement per line.
+///
+/// Handles:
+///   - comments (`# …`), blank lines, and inline comments
+///   - version constraints (`pkg>=1.0,<2`, `pkg==1.2.3`, `pkg~=1.1`)
+///   - extras (`pkg[security]==1.0` → name `pkg`)
+///   - environment markers (`pkg==1.0 ; python_version < "3.10"`)
+///   - editable/VCS lines (`-e git+…#egg=pkg` → name `pkg`)
+///   - nested includes (`-r base.txt`) recorded as entrypoint refs
+fn parse_requirements_txt(conn: &Connection, file_path: &str, source: &[u8]) -> Result<()> {
+    for raw_line in std::str::from_utf8(source).unwrap_or("").lines() {
+        // Editable/VCS installs carry their package name in an `#egg=` fragment
+        // that must be read before generic comment stripping removes it.
+        if raw_line.contains("#egg=") {
+            if let Some(egg) = extract_egg_name(raw_line) {
+                insert_asset_ref(conn, file_path, "depends_on", &egg, None)?;
+            }
+            continue;
+        }
+
+        // Strip full-line and inline comments before anything else.
+        let mut spec = raw_line.split('#').next().unwrap_or("").trim().to_string();
+        if spec.is_empty() {
+            continue;
+        }
+
+        // Include/constraint directives: `-r base.txt` / `-c constraints.txt`.
+        if let Some(rest) = spec
+            .strip_prefix("-r ")
+            .or_else(|| spec.strip_prefix("--requirement "))
+            .or_else(|| spec.strip_prefix("-c "))
+        {
+            insert_asset_ref(conn, file_path, "entrypoint", rest.trim(), None)?;
+            continue;
+        }
+
+        // Other pip options (-i/--index-url/…) carry no dependency name.
+        if spec.starts_with('-') {
+            continue;
+        }
+
+        // Environment markers are not part of the stored constraint.
+        if let Some((head, _marker)) = spec.clone().split_once(';') {
+            spec = head.trim().to_string();
+        }
+
+        let name = extract_dep_name(&spec);
+        if name.is_empty() {
+            continue;
+        }
+        let constraint: Option<String> = spec
+            .strip_prefix(name)
+            .map(|rest| {
+                // Drop extras (`[security]`) so only version comparators remain.
+                let rest = rest.trim_start();
+                let rest = if rest.starts_with('[') {
+                    match rest.find(']') {
+                        Some(end) => &rest[end + 1..],
+                        None => rest,
+                    }
+                } else {
+                    rest
+                };
+                rest.trim().trim_matches(',').to_string()
+            })
+            .filter(|rest| !rest.is_empty());
+        insert_asset_ref(
+            conn,
+            file_path,
+            "depends_on",
+            name,
+            constraint.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Extract the `#egg=<name>` fragment from an editable/VCS requirement line.
+fn extract_egg_name(spec: &str) -> Option<String> {
+    let egg = spec.split("#egg=").nth(1)?;
+    let name = egg
+        .split(|c: char| matches!(c, '#' | '&' | ' '))
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +234,7 @@ fn parse_pyproject_toml(conn: &Connection, file_path: &str, source: &[u8]) -> Re
 fn extract_dep_name(s: &str) -> &str {
     let s = s.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
     // Stop at any version specifier, extras bracket, or whitespace
-    s.split(|c: char| c == '>' || c == '<' || c == '=' || c == '!' || c == '[' || c == ' ' || c == ';')
+    s.split(|c: char| c == '>' || c == '<' || c == '=' || c == '!' || c == '~' || c == '[' || c == ' ' || c == ';')
         .next()
         .unwrap_or(s)
         .trim()

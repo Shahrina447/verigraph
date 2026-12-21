@@ -27,10 +27,12 @@ fn is_watchable_file(path: &Path) -> bool {
         return true;
     }
     // Manifest/config files indexed into asset_refs also need re-index on save.
-    matches!(
-        path.file_name().and_then(|n| n.to_str()),
+    let name = path.file_name().and_then(|n| n.to_str());
+    let is_manifest = matches!(
+        name,
         Some("Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile")
-    )
+    ) || name.is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt"));
+    is_manifest
 }
 
 /// Spawns a background file watcher that keeps the SQLite graph fresh.
