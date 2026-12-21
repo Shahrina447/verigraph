@@ -1,0 +1,214 @@
+//! Single owner of the SQLite graph schema: tables, secondary indexes,
+//! migrations, and degree-counter maintenance. Every other crate reaches the
+//! database through this module (or `graphdb::sql` / `graphdb::rows`), never by
+//! embedding DDL fragments of its own.
+
+use lang::kinds;
+use rusqlite::{Connection, Result};
+
+/// Core graph tables in dependency-safe order. Anything that must enumerate
+/// "all tables" (clean-database detection, migrations) iterates this list.
+pub const TABLES: &[&str] = &[
+    "files", "nodes", "imports", "edges", "unresolved_refs", "kb_fts", "asset_refs",
+];
+
+/// Secondary indexes as a registry so creation, bulk-load drop/recreate,
+/// scratch teardown, and tests all share one definition of the set.
+pub struct IndexSpec {
+    pub name: &'static str,
+    pub table: &'static str,
+    pub create_sql: &'static str,
+}
+
+pub const SECONDARY_INDEXES: &[IndexSpec] = &[
+    IndexSpec { name: "idx_nodes_file", table: "nodes", create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path)" },
+    IndexSpec { name: "idx_nodes_qname", table: "nodes", create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name)" },
+    IndexSpec { name: "idx_imports_file", table: "imports", create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_path)" },
+    IndexSpec { name: "idx_imports_symbol", table: "imports", create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name)" },
+    IndexSpec { name: "idx_edges_outbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind)" },
+    IndexSpec { name: "idx_edges_inbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind)" },
+    IndexSpec { name: "idx_unresolved_file", table: "unresolved_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)" },
+    IndexSpec { name: "idx_asset_refs_src", table: "asset_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file)" },
+];
+
+/// Number of secondary indexes — tests assert against this instead of a magic count.
+pub const SECONDARY_INDEX_COUNT: usize = SECONDARY_INDEXES.len();
+
+pub fn create_secondary_indexes(conn: &Connection) -> Result<()> {
+    for index in SECONDARY_INDEXES {
+        conn.execute_batch(index.create_sql)?;
+    }
+    Ok(())
+}
+
+pub fn drop_secondary_indexes(conn: &Connection) -> Result<()> {
+    for index in SECONDARY_INDEXES {
+        conn.execute_batch(&format!("DROP INDEX IF EXISTS {};", index.name))?;
+    }
+    Ok(())
+}
+
+pub fn init_db(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(64);
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
+
+        CREATE TABLE IF NOT EXISTS files (
+            file_path       TEXT PRIMARY KEY,
+            content_hash    TEXT NOT NULL,      -- XXH3-64 hex digest of raw file bytes
+            language        TEXT NOT NULL,      -- labels from the `lang` registry
+            size_bytes       INTEGER NOT NULL,
+            last_indexed_at INTEGER NOT NULL    -- Unix timestamp (seconds)
+        );
+
+        CREATE TABLE IF NOT EXISTS nodes (
+            id              TEXT PRIMARY KEY,
+            kind            TEXT NOT NULL,      -- lang::kinds::NODE_* values
+            name            TEXT NOT NULL,
+            qualified_name  TEXT NOT NULL,
+            file_path       TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            start_line      INTEGER NOT NULL,
+            end_line        INTEGER NOT NULL,
+            start_byte      INTEGER NOT NULL,   -- exact disk slice start for Level 2 fetch
+            end_byte        INTEGER NOT NULL,   -- exact disk slice end for Level 2 fetch
+            inbound_count   INTEGER NOT NULL DEFAULT 0,
+            outbound_count  INTEGER NOT NULL DEFAULT 0,
+            kb_l0_sig       TEXT NOT NULL,      -- ~15 tokens: signature line
+            kb_l1_contract  TEXT NOT NULL       -- ~60 tokens: docstring / contract
+        );
+
+        CREATE TABLE IF NOT EXISTS imports (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path        TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            module_path      TEXT NOT NULL,
+            symbol_name      TEXT,
+            alias            TEXT,
+            is_wildcard      INTEGER NOT NULL DEFAULT 0,
+            is_reexport      INTEGER NOT NULL DEFAULT 0,
+            resolved_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+            line             INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS edges (
+            src_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            dst_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            kind            TEXT NOT NULL,      -- lang::kinds::EDGE_* values
+            call_line       INTEGER,
+            call_expr       TEXT,
+            confidence      REAL NOT NULL,      -- lang::kinds::CONF_*
+            source_tier     TEXT NOT NULL,      -- lang::kinds::TIER_*
+            is_semantic     INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (src_id, dst_id, kind)
+        );
+
+        CREATE TABLE IF NOT EXISTS unresolved_refs (
+            src_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            raw_symbol      TEXT NOT NULL,
+            kind            TEXT NOT NULL,      -- lang::kinds::REF_*
+            file_path       TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            line            INTEGER NOT NULL,
+            enclosing_class TEXT
+        );
+
+        -- Non-code asset metadata: configs, manifests, Dockerfiles, dependency
+        -- constraints. Completely isolated from the semantic call graph.
+        -- `detail` carries the version constraint / command payload; `dst_file`
+        -- is reserved for genuinely file-shaped targets and stays NULL today.
+        CREATE TABLE IF NOT EXISTS asset_refs (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_file TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            dst_file TEXT,
+            ref_kind TEXT NOT NULL,             -- lang::kinds::ASSET_*
+            ref_key  TEXT NOT NULL,
+            detail   TEXT,
+            line     INTEGER
+        );
+        ",
+    )?;
+    create_secondary_indexes(conn)?;
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
+            node_id UNINDEXED,
+            name,
+            qualified_name,
+            kb_l0_sig,
+            kb_l1_contract
+        );",
+    )?;
+    Ok(())
+}
+
+/// Apply pending schema migrations on an existing database. Safe on a fresh DB.
+pub fn migrate_db(conn: &Connection) -> Result<()> {
+    let has_is_semantic: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('edges') WHERE name = 'is_semantic'")?
+        .exists([])?;
+    if !has_is_semantic {
+        conn.execute_batch(
+            "ALTER TABLE edges ADD COLUMN is_semantic INTEGER NOT NULL DEFAULT 1;
+             CREATE INDEX IF NOT EXISTS idx_edges_semantic ON edges(is_semantic, kind);",
+        )?;
+    }
+    let has_asset_detail: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('asset_refs') WHERE name = 'detail'")?
+        .exists([])?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS asset_refs (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_file TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+            dst_file TEXT,
+            ref_kind TEXT NOT NULL,
+            ref_key  TEXT,
+            detail   TEXT,
+            line     INTEGER
+        );",
+    )?;
+    if !has_asset_detail {
+        conn.execute_batch("ALTER TABLE asset_refs ADD COLUMN detail TEXT;")?;
+    }
+    Ok(())
+}
+
+/// True when the database holds no previously indexed rows, i.e. the bulk-load
+/// fast path (FKs off, secondary indexes dropped) is safe.
+pub fn database_is_clean(conn: &Connection) -> Result<bool> {
+    let predicate = TABLES
+        .iter()
+        .map(|table| format!("NOT EXISTS (SELECT 1 FROM {table})"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Ok(conn.query_row(&format!("SELECT {predicate}"), [], |row| row.get(0))?)
+}
+
+/// Refresh inbound/outbound call degree counters after edge resolution.
+pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        UPDATE nodes SET inbound_count = 0, outbound_count = 0;
+
+        UPDATE nodes
+        SET outbound_count = (
+            SELECT COUNT(*) FROM edges
+            WHERE edges.src_id = nodes.id AND edges.kind = 'calls'
+        );
+
+        UPDATE nodes
+        SET inbound_count = (
+            SELECT COUNT(*) FROM edges
+            WHERE edges.dst_id = nodes.id AND edges.kind = 'calls'
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Semantic-kind helper retained at the schema boundary for callers that think
+/// in schema terms; the constants live in `lang::kinds`.
+pub fn is_semantic_kind(kind: &str) -> bool {
+    kinds::is_semantic(kind)
+}

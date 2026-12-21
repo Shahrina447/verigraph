@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use protobuf::Message;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
+use graphdb::rows as db_rows;
+use lang::kinds;
 use scip::types::{Index, SymbolRole};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -172,7 +174,7 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
     let tx = conn.unchecked_transaction()?;
 
     for (src_id, raw_symbol, kind, file_path, line) in unresolved {
-        if kind == "calls" && existing_call_lines.contains(&(src_id.clone(), line)) {
+        if kind == kinds::REF_CALLS && existing_call_lines.contains(&(src_id.clone(), line)) {
             continue;
         }
         let Some(occs) = line_occs.get(&(file_path.clone(), line)) else {
@@ -182,17 +184,20 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        let inserted = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO edges
-             (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1.0, 'scip')",
-            )?
-            .execute(params![src_id, dst_id, kind, line, raw_symbol])?;
-        if kind == "calls" {
-            stats.scip_resolved_calls += inserted;
-        } else if kind == "inherits" {
-            stats.scip_resolved_inherits += inserted;
+        db_rows::insert_edge(
+            &tx,
+            &src_id,
+            &dst_id,
+            kind.as_str(),
+            Some(line),
+            Some(raw_symbol.as_str()),
+            kinds::CONF_SCIP,
+            kinds::TIER_SCIP,
+        )?;
+        if kind == kinds::REF_CALLS {
+            stats.scip_resolved_calls += 1;
+        } else if kind == kinds::REF_INHERITS {
+            stats.scip_resolved_inherits += 1;
         }
     }
 
@@ -222,16 +227,18 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             continue;
         };
 
-        tx.prepare_cached("UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2")?
-            .execute(params![dst_id, import_id])?;
-        let inserted = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO edges
-             (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
-             VALUES (?1, ?2, 'symbol_import', ?3, ?4, 1.0, 'scip')",
-            )?
-            .execute(params![src_file_node, dst_id, line, symbol_name])?;
-        stats.scip_resolved_imports += inserted;
+        db_rows::mark_import_resolved(&tx, import_id, &dst_id)?;
+        db_rows::insert_edge(
+            &tx,
+            &src_file_node,
+            &dst_id,
+            kinds::EDGE_SYMBOL_IMPORT,
+            Some(line),
+            symbol_name.as_deref(),
+            kinds::CONF_SCIP,
+            kinds::TIER_SCIP,
+        )?;
+        stats.scip_resolved_imports += 1;
     }
 
     slicer::schema::refresh_call_counts(&tx)?;
@@ -340,7 +347,8 @@ mod tests {
         let mut def_occ = Occurrence::new();
         def_occ.range = vec![0, 4, 13];
         def_occ.symbol = "scip-python python pkg 1.0 b/target_fn().".to_string();
-        def_occ.symbol_roles = SymbolRole::Definition as i32 | 4;
+        const SCIP_ROLE_WRITE_ACCESS: i32 = 4;
+        def_occ.symbol_roles = SymbolRole::Definition as i32 | SCIP_ROLE_WRITE_ACCESS;
 
         let mut doc_b = Document::new();
         doc_b.relative_path = "./b.py".to_string();

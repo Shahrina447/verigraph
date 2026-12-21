@@ -1,72 +1,40 @@
+//! TypeScript / TSX / JavaScript / JSX parser → `ParsedFile` rows, using the
+//! dedicated tree-sitter grammars (TS + TSX + JavaScript, the latter covering
+//! JSX natively). No SQL lives here.
+
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use graphdb::rows::{ImportRow, NodeRow, ParsedFile, RefRow};
+use lang::{
+    LANGUAGE_JAVASCRIPT, LANGUAGE_JSX, LANGUAGE_TYPESCRIPT, LANGUAGE_TSX, kinds,
+};
 use std::collections::HashMap;
 use tree_sitter::{Language, Node, Parser};
 
-pub fn parse_typescript_file(
-    conn: &Connection,
-    file_path: &str,
-    source: &[u8],
-    is_tsx: bool,
-) -> Result<()> {
-    let language: Language = if is_tsx {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    } else {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+use crate::binding::{self, BindingStack};
+
+/// Parse a module-style source file. `ext` selects both the grammar and the
+/// language label from the registry-owned extension space (`ts`, `tsx`, `js`,
+/// `mjs`, `cjs`, `jsx`).
+pub fn parse_module_file(file_path: &str, source: &[u8], ext: &str) -> Result<ParsedFile> {
+    let (language, grammar): (&'static str, Language) = match ext {
+        "tsx" | "jsx" => {
+            let label = if ext == "tsx" { LANGUAGE_TSX } else { LANGUAGE_JSX };
+            (label, tree_sitter_typescript::LANGUAGE_TSX.into())
+        }
+        "js" | "mjs" | "cjs" => (
+            LANGUAGE_JAVASCRIPT,
+            tree_sitter_javascript::LANGUAGE.into(),
+        ),
+        _ => (LANGUAGE_TYPESCRIPT, tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
     };
-    parse_module_file(conn, file_path, source, language)
-}
-/// Parse a plain JavaScript or JSX source file with the dedicated
-/// tree-sitter-javascript grammar (it covers JSX syntax natively, so
-/// `.js`/`.mjs`/`.cjs` and `.jsx` all route here).
-pub fn parse_javascript_file(
-    conn: &Connection,
-    file_path: &str,
-    source: &[u8],
-) -> Result<()> {
-    parse_module_file(conn, file_path, source, tree_sitter_javascript::LANGUAGE.into())
-}
-/// Shared TS/JS module walker: inserts the file node and walks declarations,
-/// imports/re-exports, heritage, calls, and receiver-type bindings.
-fn parse_module_file(
-    conn: &Connection,
-    file_path: &str,
-    source: &[u8],
-    language: Language,
-) -> Result<()> {
+
     let mut parser = Parser::new();
-    parser.set_language(&language)?;
+    parser.set_language(&grammar)?;
+
+    let mut parsed = ParsedFile::new(file_path, language, source);
     let Some(tree) = parser.parse(source, None) else {
-        return Ok(());
+        return Ok(parsed);
     };
-    let root = tree.root_node();
-    let file_node_id = format!("file::{file_path}");
-    let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
-    conn.prepare_cached(
-        "INSERT INTO nodes (
-            id, kind, name, qualified_name, file_path,
-            start_line, end_line, start_byte, end_byte,
-            kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7, '')
-        ON CONFLICT(id) DO UPDATE SET
-            name = excluded.name,
-            qualified_name = excluded.qualified_name,
-            file_path = excluded.file_path,
-            end_line = excluded.end_line,
-            end_byte = excluded.end_byte,
-            inbound_count = 0,
-            outbound_count = 0,
-            kb_l0_sig = excluded.kb_l0_sig",
-    )?
-    .execute(params![
-            file_node_id,
-            file_path.rsplit('/').next().unwrap_or(file_path),
-            file_path,
-            file_path,
-            total_lines,
-            source.len() as i64,
-            format!("module {file_path}"),
-        ])?;
 
     let module_qname = file_path
         .trim_end_matches(".tsx")
@@ -77,14 +45,14 @@ fn parse_module_file(
         .trim_end_matches(".cjs")
         .replace('/', ".");
 
-    let mut scope_stack: Vec<String> = vec![file_node_id];
+    let mut scope_stack: Vec<String> = vec![format!("file::{file_path}")];
     let mut qname_stack: Vec<String> = vec![module_qname];
     let mut class_stack: Vec<Option<String>> = vec![];
-    let mut bindings_stack: Vec<HashMap<String, String>> = vec![HashMap::new()];
+    let mut bindings_stack: BindingStack = vec![HashMap::new()];
 
     walk_node(
-        conn,
-        root,
+        &mut parsed,
+        tree.root_node(),
         source,
         file_path,
         &mut scope_stack,
@@ -93,50 +61,35 @@ fn parse_module_file(
         &mut bindings_stack,
     )?;
 
-    Ok(())
+    Ok(parsed)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn walk_node(
-    conn: &Connection,
+    parsed: &mut ParsedFile,
     node: Node,
     source: &[u8],
     file_path: &str,
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
     class_stack: &mut Vec<Option<String>>,
-    bindings_stack: &mut Vec<HashMap<String, String>>,
+    bindings_stack: &mut BindingStack,
 ) -> Result<()> {
     match node.kind() {
-        // ------------------------------------------------------------------
-        // class_declaration
-        // ------------------------------------------------------------------
         "class_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
-                let start_line = node.start_position().row as i64 + 1;
-                let end_line = node.end_position().row as i64 + 1;
-                let sig = extract_signature(node, source);
-                let doc = extract_jsdoc(node, source);
-
-                insert_node(
-                    conn, &id, "class", &name, &qname, file_path,
-                    start_line, end_line, node, &sig, &doc,
-                )?;
-
-                extract_class_heritage(conn, file_path, &id, node, source)?;
+                parsed.push_node(node_row(&id, kinds::NODE_CLASS, &name, &qname, node, source));
+                extract_class_heritage(parsed, file_path, &id, node, source);
 
                 scope_stack.push(id);
                 qname_stack.push(name.clone());
                 class_stack.push(Some(name));
                 bindings_stack.push(HashMap::new());
 
-                walk_children(
-                    conn, node, source, file_path,
-                    scope_stack, qname_stack, class_stack, bindings_stack,
-                )?;
+                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -146,51 +99,26 @@ fn walk_node(
             }
         }
 
-        // ------------------------------------------------------------------
-        // interface_declaration
-        // ------------------------------------------------------------------
         "interface_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
-                let start_line = node.start_position().row as i64 + 1;
-                let end_line = node.end_position().row as i64 + 1;
-                let sig = extract_signature(node, source);
-                let doc = extract_jsdoc(node, source);
-
-                insert_node(
-                    conn, &id, "interface", &name, &qname, file_path,
-                    start_line, end_line, node, &sig, &doc,
-                )?;
+                parsed.push_node(node_row(&id, kinds::NODE_INTERFACE, &name, &qname, node, source));
                 return Ok(());
             }
         }
 
-        // ------------------------------------------------------------------
-        // type_alias_declaration
-        // ------------------------------------------------------------------
         "type_alias_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
-                let start_line = node.start_position().row as i64 + 1;
-                let end_line = node.end_position().row as i64 + 1;
-                let sig = extract_signature(node, source);
-                let doc = extract_jsdoc(node, source);
-
-                insert_node(
-                    conn, &id, "type", &name, &qname, file_path,
-                    start_line, end_line, node, &sig, &doc,
-                )?;
+                parsed.push_node(node_row(&id, kinds::NODE_TYPE, &name, &qname, node, source));
                 return Ok(());
             }
         }
 
-        // ------------------------------------------------------------------
-        // function_declaration / method_definition
-        // ------------------------------------------------------------------
         "function_declaration" | "method_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
@@ -202,26 +130,14 @@ fn walk_node(
                 } else {
                     format!("{parent_scope}.{name}")
                 };
-
-                let start_line = node.start_position().row as i64 + 1;
-                let end_line = node.end_position().row as i64 + 1;
-                let sig = extract_signature(node, source);
-                let doc = extract_jsdoc(node, source);
-
-                insert_node(
-                    conn, &id, "func", &name, &qname, file_path,
-                    start_line, end_line, node, &sig, &doc,
-                )?;
+                parsed.push_node(node_row(&id, kinds::NODE_FUNC, &name, &qname, node, source));
 
                 scope_stack.push(id);
                 qname_stack.push(name);
                 class_stack.push(None);
                 bindings_stack.push(HashMap::new());
 
-                walk_children(
-                    conn, node, source, file_path,
-                    scope_stack, qname_stack, class_stack, bindings_stack,
-                )?;
+                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -231,34 +147,33 @@ fn walk_node(
             }
         }
 
-        // ------------------------------------------------------------------
-        // lexical_declaration: `const foo = (...) => ...`
-        // ------------------------------------------------------------------
+        // const foo = () => … / function expressions
         "lexical_declaration" => {
             for i in 0..node.named_child_count() {
                 let Some(child) = node.named_child(i as u32) else {
                     continue;
                 };
                 if child.kind() != "variable_declarator" {
-                    walk_node(
-                        conn, child, source, file_path,
-                        scope_stack, qname_stack, class_stack, bindings_stack,
-                    )?;
+                    walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
                     continue;
                 }
 
                 let name_node = child.child_by_field_name("name");
                 let value_node = child.child_by_field_name("value");
 
-                // Local receiver-type inference: `const svc = new UserService()`
                 if let (Some(name_node), Some(value_node)) = (name_node, value_node) {
+                    // Receiver inference: const svc = new UserService()
                     if name_node.kind() == "identifier" && value_node.kind() == "new_expression" {
                         if let Some(ctor_node) = value_node.child_by_field_name("constructor") {
                             let ctor = node_text(ctor_node, source);
                             let base_ctor = ctor.split('<').next().unwrap_or(&ctor).trim().to_string();
                             if !base_ctor.is_empty() {
                                 if let Some(scope) = bindings_stack.last_mut() {
-                                    scope.insert(node_text(name_node, source), base_ctor);
+                                    binding::record_constructor(
+                                        scope,
+                                        &node_text(name_node, source),
+                                        &base_ctor,
+                                    );
                                 }
                             }
                         }
@@ -276,26 +191,14 @@ fn walk_node(
                         } else {
                             format!("{parent_scope}.{name}")
                         };
-
-                        let start_line = node.start_position().row as i64 + 1;
-                        let end_line = node.end_position().row as i64 + 1;
-                        let sig = extract_signature(node, source);
-                        let doc = extract_jsdoc(node, source);
-
-                        insert_node(
-                            conn, &id, "func", &name, &qname, file_path,
-                            start_line, end_line, node, &sig, &doc,
-                        )?;
+                        parsed.push_node(node_row(&id, kinds::NODE_FUNC, &name, &qname, node, source));
 
                         scope_stack.push(id);
                         qname_stack.push(name);
                         class_stack.push(None);
                         bindings_stack.push(HashMap::new());
 
-                        walk_children(
-                            conn, value_node, source, file_path,
-                            scope_stack, qname_stack, class_stack, bindings_stack,
-                        )?;
+                        walk_children(parsed, value_node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
 
                         bindings_stack.pop();
                         class_stack.pop();
@@ -305,72 +208,54 @@ fn walk_node(
                     }
                 }
 
-                walk_node(
-                    conn, child, source, file_path,
-                    scope_stack, qname_stack, class_stack, bindings_stack,
-                )?;
+                walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
             }
             return Ok(());
         }
 
-        // ------------------------------------------------------------------
-        // import_statement: default, named { a as b }, namespace * as ns
-        // ------------------------------------------------------------------
         "import_statement" => {
-            extract_import_statement(conn, file_path, node, source)?;
+            extract_import_statement(parsed, file_path, node, source);
             return Ok(());
         }
 
-        // ------------------------------------------------------------------
-        // export_statement: barrel re-exports (`export * from`, `export { a } from`)
-        // ------------------------------------------------------------------
         "export_statement" => {
             if node.child_by_field_name("source").is_some() {
-                extract_reexport_statement(conn, file_path, node, source)?;
+                extract_reexport_statement(parsed, file_path, node, source);
                 return Ok(());
             }
         }
 
-        // ------------------------------------------------------------------
-        // call_expression / new_expression
-        // ------------------------------------------------------------------
         "call_expression" => {
             if let Some(func_node) = node.child_by_field_name("function") {
-                record_call_ref(conn, file_path, node, func_node, source, scope_stack, class_stack, bindings_stack)?;
+                record_call_ref(parsed, file_path, node, func_node, source, scope_stack, class_stack, bindings_stack);
             }
         }
         "new_expression" => {
             if let Some(ctor_node) = node.child_by_field_name("constructor") {
-                record_call_ref(conn, file_path, node, ctor_node, source, scope_stack, class_stack, bindings_stack)?;
+                record_call_ref(parsed, file_path, node, ctor_node, source, scope_stack, class_stack, bindings_stack);
             }
         }
 
         _ => {}
     }
 
-    walk_children(
-        conn, node, source, file_path,
-        scope_stack, qname_stack, class_stack, bindings_stack,
-    )
+    walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn walk_children(
-    conn: &Connection,
+    parsed: &mut ParsedFile,
     node: Node,
     source: &[u8],
     file_path: &str,
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
     class_stack: &mut Vec<Option<String>>,
-    bindings_stack: &mut Vec<HashMap<String, String>>,
+    bindings_stack: &mut BindingStack,
 ) -> Result<()> {
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            walk_node(
-                conn, child, source, file_path,
-                scope_stack, qname_stack, class_stack, bindings_stack,
-            )?;
+            walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
         }
     }
     Ok(())
@@ -378,58 +263,50 @@ fn walk_children(
 
 #[allow(clippy::too_many_arguments)]
 fn record_call_ref(
-    conn: &Connection,
-    file_path: &str,
+    parsed: &mut ParsedFile,
+    _file_path: &str,
     call_node: Node,
     target_node: Node,
     source: &[u8],
     scope_stack: &[String],
     class_stack: &[Option<String>],
-    bindings_stack: &[HashMap<String, String>],
-) -> Result<()> {
-    let mut raw_symbol = node_text(target_node, source);
+    bindings_stack: &BindingStack,
+) {
+    let raw_symbol = binding::rewrite_receiver(node_text(target_node, source), bindings_stack);
     if raw_symbol.is_empty() {
-        return Ok(());
-    }
-    if let Some((head, tail)) = raw_symbol.split_once('.') {
-        if let Some(ty) = bindings_stack
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(head).map(|s| s.as_str()))
-        {
-            raw_symbol = format!("{ty}.{tail}");
-        }
+        return;
     }
     let line = call_node.start_position().row as i64 + 1;
     if let Some(src_id) = scope_stack.last() {
-        let enclosing_class: Option<&str> = class_stack
+        let enclosing_class = class_stack
             .iter()
             .rev()
-            .find_map(|c| c.as_deref());
-        conn.prepare_cached(
-            "INSERT INTO unresolved_refs
-             (src_id, raw_symbol, kind, file_path, line, enclosing_class)
-             VALUES (?1, ?2, 'calls', ?3, ?4, ?5)",
-        )?
-        .execute(params![src_id, raw_symbol, file_path, line, enclosing_class])?;
+            .find_map(|c| c.as_deref())
+            .map(str::to_string);
+        parsed.push_ref(RefRow {
+            src_id: src_id.clone(),
+            raw_symbol,
+            kind: kinds::REF_CALLS,
+            line,
+            enclosing_class,
+        });
     }
-    Ok(())
 }
 
 fn extract_import_statement(
-    conn: &Connection,
+    parsed: &mut ParsedFile,
     file_path: &str,
     node: Node,
     source: &[u8],
-) -> Result<()> {
+) {
     let Some(source_node) = node.child_by_field_name("source") else {
-        return Ok(());
+        return;
     };
     let module_path = node_text(source_node, source)
         .trim_matches(|c| c == '\'' || c == '"')
         .to_string();
     if module_path.is_empty() {
-        return Ok(());
+        return;
     }
     let line = node.start_position().row as i64 + 1;
 
@@ -446,32 +323,36 @@ fn extract_import_statement(
                 continue;
             };
             match clause_item.kind() {
-                // Default import: `import Foo from './foo'`
+                // Default import: import Foo from './foo'
                 "identifier" => {
                     let name = node_text(clause_item, source);
-                    conn.prepare_cached(
-                        "INSERT INTO imports
-                         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-                         VALUES (?1, ?2, ?3, ?3, 0, 0, ?4)",
-                    )?
-                    .execute(params![file_path, module_path, name, line])?;
+                    parsed.push_import(ImportRow {
+                        module_path: module_path.clone(),
+                        symbol_name: Some(name.clone()),
+                        alias: Some(name),
+                        is_wildcard: false,
+                        is_reexport: false,
+                        line,
+                    });
                     inserted_any = true;
                 }
-                // Namespace import: `import * as ns from './foo'`
+                // Namespace import: import * as ns from './foo'
                 "namespace_import" => {
                     let alias = clause_item
                         .named_child(0)
                         .map(|n| node_text(n, source))
                         .filter(|s| !s.is_empty());
-                    conn.prepare_cached(
-                        "INSERT INTO imports
-                         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-                         VALUES (?1, ?2, NULL, ?3, 1, 0, ?4)",
-                    )?
-                    .execute(params![file_path, module_path, alias, line])?;
+                    parsed.push_import(ImportRow {
+                        module_path: module_path.clone(),
+                        symbol_name: None,
+                        alias,
+                        is_wildcard: true,
+                        is_reexport: false,
+                        line,
+                    });
                     inserted_any = true;
                 }
-                // Named imports: `import { a, b as c } from './foo'`
+                // Named imports: import { a, b as c } from './foo'
                 "named_imports" => {
                     for k in 0..clause_item.named_child_count() {
                         let Some(spec) = clause_item.named_child(k as u32) else {
@@ -487,12 +368,14 @@ fn extract_import_statement(
                         let alias = spec
                             .child_by_field_name("alias")
                             .map(|a| node_text(a, source));
-                        conn.prepare_cached(
-                            "INSERT INTO imports
-                             (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-                             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
-                        )?
-                        .execute(params![file_path, module_path, sym, alias, line])?;
+                        parsed.push_import(ImportRow {
+                            module_path: module_path.clone(),
+                            symbol_name: Some(sym),
+                            alias,
+                            is_wildcard: false,
+                            is_reexport: false,
+                            line,
+                        });
                         inserted_any = true;
                     }
                 }
@@ -501,33 +384,34 @@ fn extract_import_statement(
         }
     }
 
-    // Side-effect import: `import './polyfill'`
+    // Side-effect import: import './polyfill'
     if !inserted_any {
-        conn.prepare_cached(
-            "INSERT INTO imports
-             (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-             VALUES (?1, ?2, NULL, NULL, 0, 0, ?3)",
-        )?
-        .execute(params![file_path, module_path, line])?;
+        parsed.push_import(ImportRow {
+            module_path,
+            symbol_name: None,
+            alias: None,
+            is_wildcard: false,
+            is_reexport: false,
+            line,
+        });
     }
-
-    Ok(())
+    let _ = file_path;
 }
 
 fn extract_reexport_statement(
-    conn: &Connection,
-    file_path: &str,
+    parsed: &mut ParsedFile,
+    _file_path: &str,
     node: Node,
     source: &[u8],
-) -> Result<()> {
+) {
     let Some(source_node) = node.child_by_field_name("source") else {
-        return Ok(());
+        return;
     };
     let module_path = node_text(source_node, source)
         .trim_matches(|c| c == '\'' || c == '"')
         .to_string();
     if module_path.is_empty() {
-        return Ok(());
+        return;
     }
     let line = node.start_position().row as i64 + 1;
     let mut inserted_any = false;
@@ -552,12 +436,14 @@ fn extract_reexport_statement(
                     let alias = spec
                         .child_by_field_name("alias")
                         .map(|a| node_text(a, source));
-                    conn.prepare_cached(
-                        "INSERT INTO imports
-                         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-                         VALUES (?1, ?2, ?3, ?4, 0, 1, ?5)",
-                    )?
-                    .execute(params![file_path, module_path, sym, alias, line])?;
+                    parsed.push_import(ImportRow {
+                        module_path: module_path.clone(),
+                        symbol_name: Some(sym),
+                        alias,
+                        is_wildcard: false,
+                        is_reexport: true,
+                        line,
+                    });
                     inserted_any = true;
                 }
             }
@@ -566,38 +452,40 @@ fn extract_reexport_statement(
                     .named_child(0)
                     .map(|n| node_text(n, source))
                     .filter(|s| !s.is_empty());
-                conn.prepare_cached(
-                    "INSERT INTO imports
-                     (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-                     VALUES (?1, ?2, NULL, ?3, 1, 1, ?4)",
-                )?
-                .execute(params![file_path, module_path, alias, line])?;
+                parsed.push_import(ImportRow {
+                    module_path: module_path.clone(),
+                    symbol_name: None,
+                    alias,
+                    is_wildcard: true,
+                    is_reexport: true,
+                    line,
+                });
                 inserted_any = true;
             }
             _ => {}
         }
     }
 
-    // `export * from './foo'` has no export_clause / namespace_export
+    // export * from './foo'
     if !inserted_any {
-        conn.prepare_cached(
-            "INSERT INTO imports
-             (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-             VALUES (?1, ?2, NULL, NULL, 1, 1, ?3)",
-        )?
-        .execute(params![file_path, module_path, line])?;
+        parsed.push_import(ImportRow {
+            module_path,
+            symbol_name: None,
+            alias: None,
+            is_wildcard: true,
+            is_reexport: true,
+            line,
+        });
     }
-
-    Ok(())
 }
 
 fn extract_class_heritage(
-    conn: &Connection,
-    file_path: &str,
+    parsed: &mut ParsedFile,
+    _file_path: &str,
     class_id: &str,
     class_node: Node,
     source: &[u8],
-) -> Result<()> {
+) {
     for i in 0..class_node.named_child_count() {
         let Some(child) = class_node.named_child(i as u32) else {
             continue;
@@ -615,70 +503,44 @@ fn extract_class_heritage(
                     let Some(target) = clause.named_child(k as u32) else {
                         continue;
                     };
-                    // Strip generic type args if any, e.g. Base<T> -> Base
+                    // Strip generic type args: Base<T> -> Base
                     let raw = node_text(target, source);
                     let base_name = raw.split('<').next().unwrap_or("").trim();
                     if !base_name.is_empty() {
-                        conn.prepare_cached(
-                            "INSERT INTO unresolved_refs
-                             (src_id, raw_symbol, kind, file_path, line, enclosing_class)
-                             VALUES (?1, ?2, 'inherits', ?3, ?4, NULL)",
-                        )?
-                        .execute(params![class_id, base_name, file_path, line])?;
+                        parsed.push_ref(RefRow {
+                            src_id: class_id.to_string(),
+                            raw_symbol: base_name.to_string(),
+                            kind: kinds::REF_INHERITS,
+                            line,
+                            enclosing_class: None,
+                        });
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_node(
-    conn: &Connection,
+fn node_row(
     id: &str,
-    kind: &str,
+    kind: &'static str,
     name: &str,
     qname: &str,
-    file_path: &str,
-    start_line: i64,
-    end_line: i64,
     node: Node,
-    sig: &str,
-    doc: &str,
-) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO nodes (
-            id, kind, name, qualified_name, file_path,
-            start_line, end_line, start_byte, end_byte,
-            kb_l0_sig, kb_l1_contract
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT(id) DO UPDATE SET
-            kind = excluded.kind,
-            name = excluded.name,
-            qualified_name = excluded.qualified_name,
-            file_path = excluded.file_path,
-            start_line = excluded.start_line,
-            end_line = excluded.end_line,
-            start_byte = excluded.start_byte,
-            end_byte = excluded.end_byte,
-            inbound_count = 0,
-            outbound_count = 0,
-            kb_l0_sig = excluded.kb_l0_sig,
-            kb_l1_contract = excluded.kb_l1_contract",
-    )?
-    .execute(params![
-            id, kind, name, qname, file_path,
-            start_line, end_line,
-            node.start_byte() as i64,
-            node.end_byte() as i64,
-            sig, doc,
-        ])?;
-    // NOTE: kb_fts rows are derived from `nodes` by the index paths after
-    // parsing (see parallel::flush_bundle / index_file_inner), so duplicate
-    // definitions cannot produce duplicate FTS rows and parsing does no
-    // tokenizer work at all.
-    Ok(())
+    source: &[u8],
+) -> NodeRow {
+    NodeRow {
+        id: id.to_string(),
+        kind,
+        name: name.to_string(),
+        qualified_name: qname.to_string(),
+        start_line: node.start_position().row as i64 + 1,
+        end_line: node.end_position().row as i64 + 1,
+        start_byte: node.start_byte() as i64,
+        end_byte: node.end_byte() as i64,
+        kb_l0_sig: extract_signature(node, source),
+        kb_l1_contract: extract_jsdoc(node, source),
+    }
 }
 
 fn node_text(node: Node, source: &[u8]) -> String {
@@ -686,12 +548,16 @@ fn node_text(node: Node, source: &[u8]) -> String {
 }
 
 fn extract_signature(node: Node, source: &[u8]) -> String {
-    let text = node_text(node, source);
-    text.lines().next().unwrap_or("").trim().to_string()
+    node_text(node, source)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 fn extract_jsdoc(node: Node, source: &[u8]) -> String {
-    // Check previous sibling (or parent's previous sibling for `export ...`) for a `/** ... */` comment
+    // Check the previous sibling (or the parent's, for `export …`) for /** */
     let target = if node.parent().map(|p| p.kind()) == Some("export_statement") {
         node.parent().unwrap()
     } else {

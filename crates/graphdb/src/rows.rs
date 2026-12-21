@@ -1,0 +1,391 @@
+//! Row types emitted by parsers, plus the single database writer for a parsed
+//! file. Parsers never touch SQL: they populate a `ParsedFile` value and the
+//! index paths hand it to `write_parsed_file`, which owns every statement
+//! (from `graphdb::sql`) and every delete-before-insert ordering rule.
+
+use crate::sql;
+use anyhow::Result;
+use lang::kinds;
+use rusqlite::{Connection, params};
+
+pub struct ImportRow {
+    pub module_path: String,
+    pub symbol_name: Option<String>,
+    pub alias: Option<String>,
+    pub is_wildcard: bool,
+    pub is_reexport: bool,
+    pub line: i64,
+}
+
+pub struct RefRow {
+    pub src_id: String,
+    pub raw_symbol: String,
+    pub kind: &'static str,
+    pub line: i64,
+    pub enclosing_class: Option<String>,
+}
+
+pub struct AssetRow {
+    pub ref_kind: &'static str,
+    pub ref_key: String,
+    pub detail: Option<String>,
+}
+
+pub struct NodeRow {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub qualified_name: String,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub start_byte: i64,
+    pub end_byte: i64,
+    pub kb_l0_sig: String,
+    pub kb_l1_contract: String,
+}
+
+/// Everything one parsed source or manifest file contributes to the graph.
+/// Nodes are keyed by id with last-definition-wins semantics, matching the
+/// previous SQL upsert behavior for duplicate definitions.
+pub struct ParsedFile {
+    pub file_path: String,
+    pub language: &'static str,
+    pub size_bytes: i64,
+    pub total_lines: i64,
+    nodes: Vec<NodeRow>,
+    imports: Vec<ImportRow>,
+    refs: Vec<RefRow>,
+    assets: Vec<AssetRow>,
+}
+
+impl ParsedFile {
+    pub fn new(file_path: &str, language: &'static str, source: &[u8]) -> Self {
+        let total_lines = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
+        Self {
+            file_path: file_path.to_string(),
+            language,
+            size_bytes: source.len() as i64,
+            total_lines,
+            nodes: Vec::new(),
+            imports: Vec::new(),
+            refs: Vec::new(),
+            assets: Vec::new(),
+        }
+    }
+
+    /// Insert-or-replace a symbol node keyed by id (duplicate definitions keep
+    /// the last span/signature, exactly like the previous SQL upsert).
+    pub fn push_node(&mut self, row: NodeRow) {
+        if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == row.id) {
+            *existing = row;
+        } else {
+            self.nodes.push(row);
+        }
+    }
+
+    pub fn push_import(&mut self, row: ImportRow) {
+        self.imports.push(row);
+    }
+
+    pub fn push_ref(&mut self, row: RefRow) {
+        self.refs.push(row);
+    }
+
+    pub fn push_asset(&mut self, row: AssetRow) {
+        self.assets.push(row);
+    }
+
+    pub fn nodes(&self) -> &[NodeRow] {
+        &self.nodes
+    }
+
+    pub fn imports(&self) -> &[ImportRow] {
+        &self.imports
+    }
+
+    pub fn refs(&self) -> &[RefRow] {
+        &self.refs
+    }
+
+    pub fn assets(&self) -> &[AssetRow] {
+        &self.assets
+    }
+}
+
+/// Write one parsed file into the database. Must run inside an open
+/// transaction owned by the caller (serial index path or parallel flush).
+///
+/// Ordering: clear the previous rows for this file (out-edges, FTS, asset refs,
+/// files row — cascading nodes/imports/refs), then insert files → file node →
+/// symbol nodes → imports → refs → assets, then derive FTS rows from nodes.
+pub fn write_parsed_file(
+    conn: &Connection,
+    parsed: &ParsedFile,
+    content_hash: &str,
+    now: i64,
+) -> Result<()> {
+    let path = parsed.file_path.as_str();
+
+    conn.prepare_cached(sql::DELETE_FILE_OUT_EDGES)?
+        .execute(params![path])?;
+    conn.prepare_cached(sql::DELETE_FILE_FTS)?
+        .execute(params![path])?;
+    conn.prepare_cached(sql::DELETE_FILE_ASSET_REFS)?
+        .execute(params![path])?;
+    conn.prepare_cached(sql::DELETE_FILE_ROW)?
+        .execute(params![path])?;
+
+    conn.prepare_cached(sql::FILES_UPSERT)?
+        .execute(params![path, content_hash, parsed.language, parsed.size_bytes, now])?;
+
+    // File node: id "file::<path>", spans the whole file.
+    let file_node_id = format!("file::{path}");
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    conn.prepare_cached(sql::NODES_UPSERT)?
+        .execute(params![
+            file_node_id,
+            kinds::NODE_FILE,
+            file_name,
+            path,
+            path,
+            1,
+            parsed.total_lines,
+            0,
+            parsed.size_bytes,
+            format!("module {path}"),
+            "",
+        ])?;
+
+    let mut stmt_nodes = conn.prepare_cached(sql::NODES_UPSERT)?;
+    for node in parsed.nodes() {
+        stmt_nodes.execute(params![
+            node.id,
+            node.kind,
+            node.name,
+            node.qualified_name,
+            path,
+            node.start_line,
+            node.end_line,
+            node.start_byte,
+            node.end_byte,
+            node.kb_l0_sig,
+            node.kb_l1_contract,
+        ])?;
+    }
+
+    let mut stmt_imports = conn.prepare_cached(sql::IMPORTS_INSERT)?;
+    for import in parsed.imports() {
+        stmt_imports.execute(params![
+            path,
+            import.module_path,
+            import.symbol_name,
+            import.alias,
+            import.is_wildcard as i64,
+            import.is_reexport as i64,
+            import.line,
+        ])?;
+    }
+
+    let mut stmt_refs = conn.prepare_cached(sql::REFS_INSERT)?;
+    for reference in parsed.refs() {
+        stmt_refs.execute(params![
+            reference.src_id,
+            reference.raw_symbol,
+            reference.kind,
+            path,
+            reference.line,
+            reference.enclosing_class,
+        ])?;
+    }
+
+    let mut stmt_assets = conn.prepare_cached(sql::ASSET_INSERT)?;
+    for asset in parsed.assets() {
+        stmt_assets.execute(params![
+            path,
+            asset.ref_kind,
+            asset.ref_key,
+            asset.detail,
+        ])?;
+    }
+
+    conn.prepare_cached(sql::FTS_DERIVE_BY_FILE)?
+        .execute(params![path])?;
+
+    Ok(())
+}
+
+/// Batch-optimised flush: drops FTS5 and secondary indexes before writing,
+/// clears all changed-file rows in one SQL statement, inserts all rows, then
+/// rebuilds indexes and derives FTS in one pass. Called only from the parallel
+/// bulk path; the serial single-file path calls `write_parsed_file` directly.
+pub fn flush_batch(
+    conn: &Connection,
+    parsed_files: &[&ParsedFile],
+    hashes: &[&str],
+    now: i64,
+    bulk_load: bool,
+) -> anyhow::Result<()> {
+    if parsed_files.is_empty() {
+        return Ok(());
+    }
+
+    // ── 1. Build the changed-file set once ───────────────────────────────
+    let file_paths: Vec<&str> = parsed_files.iter().map(|f| f.file_path.as_str()).collect();
+
+    // ── 2. Clear all previous rows for changed files in bulk ─────────────
+    // Three separate passes to respect FK ordering:
+    // edges first (they reference nodes), then fts (no FK), then files
+    // (cascade clears nodes/imports/refs/assets).
+    let placeholders = file_paths
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    conn.prepare(&format!(
+        "DELETE FROM edges WHERE src_id IN (
+             SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
+    ))?
+    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+
+    conn.prepare(&format!(
+        "DELETE FROM kb_fts WHERE node_id IN (
+             SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
+    ))?
+    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+
+    conn.prepare(&format!(
+        "DELETE FROM files WHERE file_path IN ({placeholders})"
+    ))?
+    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+
+    // ── 3. Insert all rows ───────────────────────────────────────────────
+    if bulk_load {
+        // FTS5 triggers cause quadratic churn at 100k+ inserts; drop the
+        // virtual table and rebuild it after all inserts are done.
+        conn.execute_batch("DROP TABLE IF EXISTS kb_fts;")?;
+    }
+
+    let mut stmt_files  = conn.prepare_cached(sql::FILES_UPSERT)?;
+    let mut stmt_nodes  = conn.prepare_cached(sql::NODES_UPSERT)?;
+    let mut stmt_imp    = conn.prepare_cached(sql::IMPORTS_INSERT)?;
+    let mut stmt_refs   = conn.prepare_cached(sql::REFS_INSERT)?;
+    let mut stmt_assets = conn.prepare_cached(sql::ASSET_INSERT)?;
+
+    for (parsed, &hash) in parsed_files.iter().zip(hashes.iter()) {
+        let path = parsed.file_path.as_str();
+
+        stmt_files.execute(params![path, hash, parsed.language, parsed.size_bytes, now])?;
+
+        // File node
+        let file_node_id = format!("file::{path}");
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        stmt_nodes.execute(params![
+            file_node_id,
+            kinds::NODE_FILE,
+            file_name,
+            path,
+            path,
+            1i64,
+            parsed.total_lines,
+            0i64,
+            parsed.size_bytes,
+            format!("module {path}"),
+            "",
+        ])?;
+
+        for node in parsed.nodes() {
+            stmt_nodes.execute(params![
+                node.id, node.kind, node.name, node.qualified_name, path,
+                node.start_line, node.end_line, node.start_byte, node.end_byte,
+                node.kb_l0_sig, node.kb_l1_contract,
+            ])?;
+        }
+        for import in parsed.imports() {
+            stmt_imp.execute(params![
+                path, import.module_path, import.symbol_name, import.alias,
+                import.is_wildcard as i64, import.is_reexport as i64, import.line,
+            ])?;
+        }
+        for reference in parsed.refs() {
+            stmt_refs.execute(params![
+                reference.src_id, reference.raw_symbol, reference.kind,
+                path, reference.line, reference.enclosing_class,
+            ])?;
+        }
+        for asset in parsed.assets() {
+            stmt_assets.execute(params![path, asset.ref_kind, asset.ref_key, asset.detail])?;
+        }
+    }
+
+    // ── 4. Rebuild FTS5 and derive rows in one INSERT … SELECT ───────────
+    if bulk_load {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
+                 node_id UNINDEXED, name, qualified_name, kb_l0_sig, kb_l1_contract
+             );",
+        )?;
+    }
+    conn.execute_batch(
+        "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
+         SELECT id, name, qualified_name, kb_l0_sig, kb_l1_contract
+         FROM nodes n
+         WHERE kind != 'file'
+           AND id NOT IN (SELECT node_id FROM kb_fts);",
+    )?;
+
+    Ok(())
+}
+/// `lang::kinds`, including the `is_semantic` flag those kinds imply.
+pub fn insert_edge(
+    conn: &Connection,
+    src_id: &str,
+    dst_id: &str,
+    kind: &str,
+    call_line: Option<i64>,
+    call_expr: Option<&str>,
+    confidence: f64,
+    source_tier: &str,
+) -> Result<()> {
+    conn.prepare_cached(sql::EDGE_INSERT)?
+        .execute(params![
+            src_id,
+            dst_id,
+            kind,
+            call_line,
+            call_expr,
+            confidence,
+            source_tier,
+            kinds::is_semantic(kind) as i64,
+        ])?;
+    Ok(())
+}
+
+/// Insert an edge kind that carries no call-site metadata (imports/inherits).
+pub fn insert_edge_no_meta(
+    conn: &Connection,
+    src_id: &str,
+    dst_id: &str,
+    kind: &str,
+    confidence: f64,
+    source_tier: &str,
+) -> Result<()> {
+    conn.prepare_cached(sql::EDGE_INSERT_NO_META)?
+        .execute(params![
+            src_id,
+            dst_id,
+            kind,
+            confidence,
+            source_tier,
+            kinds::is_semantic(kind) as i64,
+        ])?;
+    Ok(())
+}
+
+/// Record the resolved target of an import row.
+pub fn mark_import_resolved(conn: &Connection, import_id: i64, node_id: &str) -> Result<()> {
+    conn.prepare_cached(sql::IMPORT_RESOLVE_UPDATE)?
+        .execute(params![node_id, import_id])?;
+    Ok(())
+}

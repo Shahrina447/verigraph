@@ -4,7 +4,9 @@ use serde::Serialize;
 
 #[cfg(feature = "embeddings")]
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434/api/embed";
-const RRF_K: f32 = 60.0;
+use lang::tuning;
+
+pub const OLLAMA_MODEL_DEFAULT: &str = "nomic-embed-text";
 
 /// Model key stored in `node_embeddings.model` for the in-process backend.
 /// Matches `EmbeddingModel::BGESmallENV15Q`'s Display output.
@@ -63,6 +65,13 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             FOREIGN KEY(node_id) REFERENCES nodes(id) ON DELETE CASCADE
         );",
     )
+}
+
+
+/// Single node-text builder shared by the Ollama and fastembed backends so
+/// their embedding inputs can never drift apart.
+fn embed_node_text(kind: &str, qname: &str, sig: &str, contract: &str) -> String {
+    format!("{kind} {qname}\n{sig}\n{contract}").trim().to_string()
 }
 
 #[cfg(feature = "embeddings")]
@@ -152,10 +161,10 @@ pub fn rrf_fuse(fts_ids: &[String], vec_ids: &[String], limit: usize) -> Vec<(St
     let mut scores: HashMap<&str, f32> = HashMap::new();
 
     for (rank, id) in fts_ids.iter().enumerate() {
-        *scores.entry(id.as_str()).or_default() += 1.0 / (RRF_K + (rank as f32) + 1.0);
+        *scores.entry(id.as_str()).or_default() += 1.0 / (tuning::RRF_K + (rank as f32) + 1.0);
     }
     for (rank, id) in vec_ids.iter().enumerate() {
-        *scores.entry(id.as_str()).or_default() += 1.0 / (RRF_K + (rank as f32) + 1.0);
+        *scores.entry(id.as_str()).or_default() += 1.0 / (tuning::RRF_K + (rank as f32) + 1.0);
     }
 
     let mut ranked: Vec<(String, f32)> = scores
@@ -261,7 +270,7 @@ pub fn build_embeddings(
     for batch in nodes.chunks(batch_size.max(1)) {
         let texts: Vec<String> = batch
             .iter()
-            .map(|(_, kind, qname, sig, contract)| format!("{kind} {qname}\n{sig}\n{contract}"))
+            .map(|(_, kind, qname, sig, contract)| embed_node_text(&kind, &qname, &sig, &contract))
             .collect();
         let inputs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let vectors = fetch_embeddings(endpoint, model, &inputs)?;
@@ -374,11 +383,8 @@ pub fn build_embeddings_fastembed(
             let doc: String = r.get(4)?;
             // Keep node text compact: signature plus at most 256 chars of the
             // docstring contract, mirroring the Ollama backend's node text.
-            let doc_short: String = doc.chars().take(256).collect();
-            Ok((
-                id,
-                format!("{kind} {qname}\n{sig}\n{doc_short}").trim().to_string(),
-            ))
+            let doc_short: String = doc.chars().take(tuning::EMBED_DOC_MAX_CHARS).collect();
+            Ok((id, embed_node_text(&kind, &qname, &sig, &doc_short)))
         })
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()

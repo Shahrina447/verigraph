@@ -3,6 +3,7 @@ pub mod schema;
 
 use anyhow::Result;
 use budget::{ContextSlice, SlicedNode, ZoomLevel, estimate_tokens};
+use lang::kinds;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -77,7 +78,7 @@ pub fn slice_multi(
         } else {
             "SELECT dst_id, kind FROM edges WHERE src_id = ?1 AND is_semantic = 1"
         };
-        let mut out_stmt = conn.prepare(out_sql)?;
+        let mut out_stmt = conn.prepare(&out_sql)?;
         let out_edges: Vec<(String, String)> = out_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -85,8 +86,8 @@ pub fn slice_multi(
         for (dst, kind) in out_edges {
             if visited.insert(dst.clone()) {
                 let dir = match kind.as_str() {
-                    "calls" => "callee",
-                    "inherits" => "parent",
+                    k if k == kinds::EDGE_CALLS => "callee",
+                    k if k == kinds::EDGE_INHERITS => "parent",
                     _ => "import",
                 };
                 queue.push_back((dst, hop + 1, dir.to_string()));
@@ -94,19 +95,24 @@ pub fn slice_multi(
         }
 
         // Incoming: callers / subclasses — semantic edges only by default
+        let semantic_kinds = format!(
+            "'{}', '{}'",
+            kinds::EDGE_CALLS,
+            kinds::EDGE_INHERITS,
+        );
         let in_sql = if include_configs {
-            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ('calls', 'inherits')"
+            format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds})")
         } else {
-            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ('calls', 'inherits') AND is_semantic = 1"
+            format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds}) AND is_semantic = 1")
         };
-        let mut in_stmt = conn.prepare(in_sql)?;
+        let mut in_stmt = conn.prepare(&in_sql)?;
         let in_edges: Vec<(String, String)> = in_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         for (src, kind) in in_edges {
             if visited.insert(src.clone()) {
-                let dir = if kind == "inherits" {
+                let dir = if kind == kinds::EDGE_INHERITS {
                     "subclass"
                 } else {
                     "caller"
@@ -210,7 +216,7 @@ pub fn slice_multi(
         if !target_files.is_empty() {
             let placeholders = vec!["?"; target_files.len()].join(", ");
             let sql = format!(
-                "SELECT src_file, ref_kind, ref_key, dst_file FROM asset_refs
+                "SELECT src_file, ref_kind, ref_key, coalesce(detail, dst_file) AS payload FROM asset_refs
                  WHERE src_file IN ({placeholders})
                     OR src_file NOT LIKE '%/%'
                  ORDER BY ref_kind, ref_key
@@ -242,7 +248,7 @@ pub fn slice_multi(
                 config_count += 1;
                 nodes.push(SlicedNode {
                     id: format!("asset_ref::{src_file}::{ref_kind}::{ref_key}"),
-                    kind: "config".to_string(),
+                    kind: kinds::NODE_CONFIG.to_string(),
                     qualified_name: ref_key.clone(),
                     file_path: src_file,
                     start_line: 0,

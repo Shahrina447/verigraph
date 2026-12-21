@@ -1,0 +1,191 @@
+//! Single owner of language knowledge: which file extensions Verigraph
+//! indexes, the language label stored in `files.language`, how each language
+//! renders in slice markdown fences, whether its imports resolve module-style,
+//! plus the string constants for node/edge/ref kinds, source tiers and
+//! confidences, and every tuning number that used to live inline at call sites.
+
+// ---------------------------------------------------------------------------
+// Language registry
+// ---------------------------------------------------------------------------
+
+/// One indexed language surface. `extensions` are file extensions without the
+/// leading dot; `language` is the `files.language` label; `fence` is the
+/// markdown code-fence tag used by slice rendering; `module_style` marks
+/// languages whose import specifiers are path-like (./x, ../x, @/x).
+pub struct LangSpec {
+    pub extensions: &'static [&'static str],
+    pub language: &'static str,
+    pub fence: &'static str,
+    pub module_style: bool,
+}
+
+/// `python` first so `language_for_extension` reports the canonical label for
+/// the shared `.py` extension (JS grammars reuse several extensions).
+pub const LANGUAGES: &[LangSpec] = &[
+    LangSpec { extensions: &["py"], language: "python", fence: "python", module_style: false },
+    LangSpec { extensions: &["ts"], language: "typescript", fence: "ts", module_style: true },
+    LangSpec { extensions: &["tsx"], language: "tsx", fence: "tsx", module_style: true },
+    LangSpec { extensions: &["js", "mjs", "cjs"], language: "javascript", fence: "js", module_style: true },
+    LangSpec { extensions: &["jsx"], language: "jsx", fence: "jsx", module_style: true },
+    LangSpec { extensions: &["rs"], language: "rust", fence: "rust", module_style: true },
+];
+
+/// Every extension Verigraph parses, from the registry alone.
+pub fn indexed_extensions() -> Vec<&'static str> {
+    LANGUAGES.iter().flat_map(|spec| spec.extensions.iter().copied()).collect()
+}
+
+/// True when Verigraph indexes files with this extension (no leading dot).
+pub fn is_indexed_extension(ext: &str) -> bool {
+    LANGUAGES.iter().any(|spec| spec.extensions.contains(&ext))
+}
+
+/// Language label for an extension, if indexed.
+pub fn language_for_extension(ext: &str) -> Option<&'static str> {
+    LANGUAGES
+        .iter()
+        .find(|spec| spec.extensions.contains(&ext))
+        .map(|spec| spec.language)
+}
+
+/// Markdown fence tag for a repo-relative file path.
+pub fn fence_for_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    LANGUAGES
+        .iter()
+        .find(|spec| spec.extensions.contains(&ext))
+        .map(|spec| spec.fence)
+        .unwrap_or("text")
+}
+
+/// True when a repo-relative file path belongs to a module-style language
+/// (path-like import specifiers and extension/index candidate resolution).
+pub fn is_module_style_path(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    LANGUAGES
+        .iter()
+        .any(|spec| spec.module_style && spec.extensions.contains(&ext))
+}
+
+/// Candidate file suffixes tried when resolving module-style specifiers.
+pub const MODULE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
+
+/// Candidate module file names tried for each base (flat file then barrel).
+pub fn module_candidates_for_base(base: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for ext in MODULE_EXTENSIONS {
+        out.push(format!("{base}.{ext}"));
+        out.push(format!("{base}/index.{ext}"));
+    }
+    // Legacy layout prefixes are only candidates; resolution checks the real
+    // indexed file set, so these never invent files that do not exist.
+    if !base.starts_with("src/") {
+        for ext in MODULE_EXTENSIONS {
+            out.push(format!("src/{base}.{ext}"));
+            out.push(format!("src/{base}/index.{ext}"));
+        }
+    }
+    out
+}
+
+/// Rust module candidate files for a `::`-separated module path.
+pub fn rust_module_candidates(base: &str) -> Vec<String> {
+    vec![
+        format!("{base}.rs"),
+        format!("{base}/mod.rs"),
+        format!("src/{base}.rs"),
+        format!("src/{base}/mod.rs"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Language labels (single owner for `files.language` values)
+// ---------------------------------------------------------------------------
+
+pub const LANGUAGE_PYTHON: &str = "python";
+pub const LANGUAGE_TYPESCRIPT: &str = "typescript";
+pub const LANGUAGE_TSX: &str = "tsx";
+pub const LANGUAGE_JAVASCRIPT: &str = "javascript";
+pub const LANGUAGE_JSX: &str = "jsx";
+pub const LANGUAGE_RUST: &str = "rust";
+pub const LANGUAGE_CONFIG: &str = "config";
+
+// ---------------------------------------------------------------------------
+// Node / edge / ref kind constants (single owner, compile-checked)
+// ---------------------------------------------------------------------------
+
+pub mod kinds {
+    pub const NODE_FILE: &str = "file";
+    pub const NODE_CLASS: &str = "class";
+    pub const NODE_FUNC: &str = "func";
+    pub const NODE_INTERFACE: &str = "interface";
+    pub const NODE_TYPE: &str = "type";
+    pub const NODE_CONFIG: &str = "config";
+
+    pub const EDGE_CALLS: &str = "calls";
+    pub const EDGE_IMPORTS: &str = "imports";
+    pub const EDGE_SYMBOL_IMPORT: &str = "symbol_import";
+    pub const EDGE_INHERITS: &str = "inherits";
+
+    /// Semantic edge kinds — the only kinds that count toward B1 scoring.
+    pub const SEMANTIC: &[&str] = &["calls", "imports", "symbol_import", "inherits"];
+
+    pub fn is_semantic(kind: &str) -> bool {
+        SEMANTIC.contains(&kind)
+    }
+
+    pub const REF_CALLS: &str = "calls";
+    pub const REF_INHERITS: &str = "inherits";
+
+    pub const ASSET_DEPENDS_ON: &str = "depends_on";
+    pub const ASSET_ENTRYPOINT: &str = "entrypoint";
+    pub const ASSET_BASE_IMAGE: &str = "base_image";
+    pub const ASSET_EXPOSES_PORT: &str = "exposes_port";
+
+    pub const TIER_AST_SCOPE: &str = "ast_scope";
+    pub const TIER_SCIP: &str = "scip";
+
+    pub const CONF_AST_SCOPE: f64 = 0.9;
+    pub const CONF_SCIP: f64 = 1.0;
+}
+
+// ---------------------------------------------------------------------------
+// Tuning constants (previously inline magic numbers)
+// ---------------------------------------------------------------------------
+
+pub mod tuning {
+    /// Default context-slice token budget (CLI and MCP share this).
+    pub const DEFAULT_SLICE_BUDGET: usize = 1200;
+    /// Default BFS hop distance for slices.
+    pub const DEFAULT_SLICE_HOPS: usize = 2;
+    /// Default trace depth for caller/callee tools.
+    pub const DEFAULT_TRACE_DEPTH: usize = 3;
+    /// Default result limit for symbol search / analysis tools.
+    pub const DEFAULT_SEARCH_LIMIT: usize = 10;
+    pub const DEFAULT_ANALYSIS_LIMIT: usize = 50;
+    /// FTS candidate ceiling fed into hybrid RRF fusion.
+    pub const FTS_FUSION_CANDIDATES: i64 = 25;
+    /// Config sub-budget appended when `include_configs` is set.
+    pub const CONFIG_SUB_BUDGET_TOKENS: usize = 200;
+    pub const CONFIG_MAX_REFS: usize = 5;
+    pub const CONFIG_FETCH_LIMIT: usize = 50;
+    /// Embedding node text: docstring truncation length.
+    pub const EMBED_DOC_MAX_CHARS: usize = 256;
+    /// Reciprocal Rank Fusion smoothing constant.
+    pub const RRF_K: f32 = 60.0;
+    /// Resolver: max module/barrel re-export recursion depth.
+    pub const RESOLVE_MAX_DEPTH: usize = 5;
+    /// Resolver: max inheritance BFS depth for self/super lookups.
+    pub const INHERIT_MAX_DEPTH: usize = 8;
+    /// Parallel indexer: files per rayon task.
+    pub const PARSE_CHUNK_SIZE: usize = 64;
+    /// SQLite caps ATTACHed databases (bundled build: 10); flush in groups of 8.
+    pub const ATTACH_GROUP_SIZE: usize = 8;
+    /// File watcher debounce window.
+    pub const WATCH_DEBOUNCE_MS: u64 = 250;
+}
+
+/// Directory names never indexed or watched, regardless of gitignore state.
+pub const IGNORED_DIR_NAMES: &[&str] = &[
+    ".git", "__pycache__", ".venv", "venv", "node_modules", "target",
+];

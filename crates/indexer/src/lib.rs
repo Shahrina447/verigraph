@@ -1,104 +1,93 @@
-pub mod python;
-pub mod typescript;
-pub mod manifest;
-pub mod rust_lang;
-mod parallel;
+//! Indexing crate: language routing, per-file hashing/skip, and the parallel
+//! parse-then-flush pipeline. Parsers emit `graphdb::rows::ParsedFile` values;
+//! this module plus `graphdb::rows::write_parsed_file` are the only places
+//! that touch the database during indexing.
 
-pub use slicer::schema::init_db as init_schema;
-pub use slicer::schema::migrate_db;
+pub mod binding;
+pub mod manifest;
+pub mod parallel;
+pub mod parallel_parse;
+pub mod python;
+pub mod rust_lang;
+pub mod typescript;
+
+pub use graphdb::schema::{init_db as init_schema, migrate_db};
 
 use anyhow::{anyhow, Result};
+use graphdb::rows::ParsedFile;
 use ignore::WalkBuilder;
-use rusqlite::{params, Connection, OptionalExtension};
+use lang;
+use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
-
-pub(crate) fn execute_cached<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-) -> rusqlite::Result<usize> {
-    conn.prepare_cached(sql)?.execute(params)
-}
 
 pub struct IndexStats {
     pub indexed: usize,
     pub skipped: usize,
 }
 
-/// Language parser trait — implement this to add a new language.
+/// Language parser trait — one implementation per indexed language surface.
+/// Implementations emit rows only; they never see SQL.
 pub trait LanguageParser: Send + Sync {
-    /// File extension this parser handles (without the dot, e.g. "py").
+    /// File extension this parser handles (without the dot).
     fn extension(&self) -> &'static str;
-    /// Language label stored in the `files.language` column.
-    fn language(&self) -> &'static str;
-    /// Parse `source` bytes from `rel_path` and insert nodes/imports/refs into `conn`.
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()>;
+    /// Parse `source` bytes from `rel_path` into rows.
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile>;
 }
 
-/// Built-in Python parser wrapper.
 pub struct PythonParser;
 impl LanguageParser for PythonParser {
     fn extension(&self) -> &'static str { "py" }
-    fn language(&self) -> &'static str { "python" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        python::parse_python_file(conn, rel_path, source)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        python::parse_python_file(rel_path, source)
     }
 }
 
-/// Built-in TypeScript (`.ts`) parser wrapper.
 pub struct TypeScriptParser;
 impl LanguageParser for TypeScriptParser {
     fn extension(&self) -> &'static str { "ts" }
-    fn language(&self) -> &'static str { "typescript" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_typescript_file(conn, rel_path, source, false)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        typescript::parse_module_file(rel_path, source, "ts")
     }
 }
 
-/// Built-in TSX (`.tsx`) parser wrapper.
 pub struct TsxParser;
 impl LanguageParser for TsxParser {
     fn extension(&self) -> &'static str { "tsx" }
-    fn language(&self) -> &'static str { "tsx" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_typescript_file(conn, rel_path, source, true)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        typescript::parse_module_file(rel_path, source, "tsx")
     }
 }
 
-/// Built-in JavaScript (`.js`, `.mjs`, `.cjs`) parser — dedicated JS grammar.
 pub struct JavaScriptParser;
 impl LanguageParser for JavaScriptParser {
     fn extension(&self) -> &'static str { "js" }
-    fn language(&self) -> &'static str { "javascript" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_javascript_file(conn, rel_path, source)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        typescript::parse_module_file(rel_path, source, "js")
     }
 }
 
-/// Built-in JSX (`.jsx`) parser — the JavaScript grammar covers JSX natively.
 pub struct JsxParser;
 impl LanguageParser for JsxParser {
     fn extension(&self) -> &'static str { "jsx" }
-    fn language(&self) -> &'static str { "jsx" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        typescript::parse_javascript_file(conn, rel_path, source)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        typescript::parse_module_file(rel_path, source, "jsx")
     }
 }
 
-/// Built-in Rust (`.rs`) parser wrapper.
 pub struct RustParser;
 impl LanguageParser for RustParser {
     fn extension(&self) -> &'static str { "rs" }
-    fn language(&self) -> &'static str { "rust" }
-    fn parse_file(&self, conn: &Connection, rel_path: &str, source: &[u8]) -> Result<()> {
-        rust_lang::parse_rust_file(conn, rel_path, source)
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        rust_lang::parse_rust_file(rel_path, source)
     }
 }
 
-/// Route a file extension (without leading dot) to its registered `LanguageParser`.
+/// Route a file extension (without leading dot) to its parser. The extension
+/// space itself is owned by the `lang` registry; this table only maps each
+/// routed extension to the parser implementation.
 pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
     match ext {
         "py"  => Some(Box::new(PythonParser)),
@@ -111,8 +100,28 @@ pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
     }
 }
 
-/// Index or re-index a single file. Returns true if the file was (re-)indexed,
-/// false if the hash matched and it was skipped (or extension is unsupported).
+/// Parse one file (code or manifest) into rows, choosing the parser from the
+/// shared language/manifest routing rules.
+pub fn parse_file(rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+    if manifest::is_manifest(rel_path) {
+        return manifest::parse_manifest(rel_path, source);
+    }
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let parser = parser_for_extension(ext)
+        .ok_or_else(|| anyhow!("no parser registered for {rel_path}"))?;
+    parser.parse_file(rel_path, source)
+}
+
+/// XXH3-64 content hash (the `files.content_hash` column).
+pub fn content_hash(bytes: &[u8]) -> String {
+    format!("{:016x}", xxh3_64(bytes))
+}
+
+/// Index or re-index a single file. Returns true when the file was (re-)
+/// indexed, false when the content hash matched and it was skipped.
 pub fn index_file(
     conn: &Connection,
     repo_root: &Path,
@@ -131,103 +140,48 @@ fn index_file_inner(
     rel_path: &str,
     now: i64,
 ) -> Result<bool> {
-    let ext = Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-
-    // Manifest files (Cargo.toml, pyproject.toml, package.json, Dockerfile)
-    // go into asset_refs only — never the semantic call graph.
-    if manifest::is_manifest(rel_path) {
-        let full_path = repo_root.join(rel_path);
-        if !full_path.exists() { return Ok(false); }
-        let bytes = fs::read(&full_path)?;
-        let hash = format!("{:016x}", xxh3_64(&bytes));
-        // Check if unchanged
-        let existing: Option<String> = conn
-            .prepare_cached("SELECT content_hash FROM files WHERE file_path = ?1")?
-            .query_row(params![rel_path], |row| row.get(0))
-            .optional()?;
-        if existing.as_deref() == Some(&hash) { return Ok(false); }
-        // Clear stale asset_refs for this file
-        conn.prepare_cached("DELETE FROM asset_refs WHERE src_file = ?1")?
-            .execute(params![rel_path])?;
-        conn.prepare_cached("DELETE FROM files WHERE file_path = ?1")?
-            .execute(params![rel_path])?;
-        conn.prepare_cached(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES (?1, ?2, 'config', ?3, ?4)",
-        )?.execute(params![rel_path, hash, bytes.len() as i64, now])?;
-        manifest::parse_manifest(conn, rel_path, &bytes)?;
-        return Ok(true);
+    // Unroutable files (unknown extension, unhandled manifest) are skips.
+    let routable = manifest::is_manifest(rel_path)
+        || Path::new(rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(lang::is_indexed_extension);
+    if !routable {
+        return Ok(false);
     }
 
-    // Drop unknown extensions (non-manifest, non-code)
-    let Some(parser) = parser_for_extension(ext) else {
-        return Ok(false);
-    };
-
-    let full_path = repo_root.join(rel_path);
-    let bytes = fs::read(&full_path)?;
-    let hash = format!("{:016x}", xxh3_64(&bytes));
+    let bytes = fs::read(repo_root.join(rel_path))?;
+    let hash = content_hash(&bytes);
 
     let existing: Option<String> = conn
-        .prepare_cached("SELECT content_hash FROM files WHERE file_path = ?1")?
+        .prepare_cached(graphdb::sql::FILE_HASH_LOOKUP)?
         .query_row(params![rel_path], |row| row.get(0))
         .optional()?;
-
-    if existing.as_deref() == Some(&hash) {
+    if existing.as_deref() == Some(hash.as_str()) {
         return Ok(false);
     }
 
-    // Delete outgoing edges before cascade so stale cross-file edges don't accumulate
-    conn.prepare_cached(
-        "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-    )?
-    .execute(params![rel_path])?;
-    // kb_fts rows have no FK to nodes, so they must be cleared explicitly or
-    // re-indexed files leave duplicate/stale FTS entries behind.
-    conn.prepare_cached(
-        "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-    )?
-    .execute(params![rel_path])?;
-    conn.prepare_cached("DELETE FROM files WHERE file_path = ?1")?
-        .execute(params![rel_path])?;
-    conn.prepare_cached(
-        "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![rel_path, hash, parser.language(), bytes.len() as i64, now])?;
-    parser.parse_file(conn, rel_path, &bytes)?;
-
-    // kb_fts is derived from `nodes` (parsers no longer write FTS rows), so
-    // duplicate definitions cannot produce duplicate FTS rows.
-    conn.prepare_cached(
-        "DELETE FROM kb_fts WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?1)",
-    )?
-    .execute(params![rel_path])?;
-    conn.prepare_cached(
-        "INSERT INTO kb_fts (node_id, name, qualified_name, kb_l0_sig, kb_l1_contract)
-         SELECT id, name, qualified_name, kb_l0_sig, kb_l1_contract
-         FROM nodes WHERE file_path = ?1 AND kind != 'file'",
-    )?
-    .execute(params![rel_path])?;
+    let parsed = parse_file(rel_path, &bytes)?;
+    graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
     Ok(true)
 }
 
-/// Collect repo-relative, forward-slash paths of all parseable source files.
+/// Collect repo-relative, forward-slash paths of all parseable files: every
+/// registry-indexed extension plus handled manifests.
 fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
     let mut candidates = Vec::new();
     for entry in WalkBuilder::new(repo_root).build().flatten() {
         let path = entry.path();
-        if !path.is_file() { continue; }
+        if !path.is_file() {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if parser_for_extension(ext).is_some() || manifest::is_manifest(&rel) {
+        if lang::is_indexed_extension(ext) || manifest::is_manifest(&rel) {
             candidates.push(rel);
         }
     }
@@ -257,8 +211,6 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
         return Ok(stats);
     }
 
-    // Multi-file repositories: parse chunks in parallel on rayon workers into
-    // private in-memory databases, then bulk-flush into one transaction.
     parallel::index_parallel(conn, repo_root, candidates, now)
 }
 
@@ -280,17 +232,19 @@ fn check_foreign_keys(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Parse + write a fixture exactly as the index paths do (writer creates
+    /// the files row and the file node).
+    fn write_fixture(conn: &Connection, rel_path: &str, source: &[u8]) {
+        let parsed = parse_file(rel_path, source).unwrap();
+        graphdb::rows::write_parsed_file(conn, &parsed, "h1", 0).unwrap();
+    }
 
     #[test]
     fn python_receiver_type_inference() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.py', 'h1', 'python', 100, 0)",
-            [],
-        )
-        .unwrap();
 
         let src = b"\
 class HTTPAdapter:
@@ -301,7 +255,7 @@ def run():
     adapter = HTTPAdapter()
     adapter.send()
 ";
-        python::parse_python_file(&conn, "a.py", src).unwrap();
+        write_fixture(&conn, "a.py", src);
 
         let raw: String = conn
             .query_row(
@@ -314,22 +268,41 @@ def run():
     }
 
     #[test]
+    fn python_async_functions_are_indexed_as_nodes() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let src = b"async def fetch_all():\n    await helper()\n\nasync def helper():\n    return 1\n";
+        write_fixture(&conn, "a.py", src);
+
+        let async_nodes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'func' AND name IN ('fetch_all', 'helper')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let async_calls: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE src_id = 'a.py::fetch_all'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(async_nodes, 2);
+        assert_eq!(async_calls, 1);
+    }
+
+    #[test]
     fn duplicate_node_updates_do_not_cascade_unresolved_calls() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.py', 'h1', 'python', 100, 0)",
-            [],
-        )
-        .unwrap();
 
-        python::parse_python_file(
+        write_fixture(
             &conn,
             "a.py",
             b"def duplicate():\n    first()\ndef duplicate():\n    second()\n",
-        )
-        .unwrap();
+        );
 
         let call_count: i64 = conn
             .query_row(
@@ -345,20 +318,12 @@ def run():
     fn duplicate_typescript_node_updates_do_not_cascade_unresolved_calls() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.ts', 'h1', 'typescript', 100, 0)",
-            [],
-        )
-        .unwrap();
 
-        typescript::parse_typescript_file(
+        write_fixture(
             &conn,
             "a.ts",
             b"function duplicate() { first(); }\nfunction duplicate() { second(); }\n",
-            false,
-        )
-        .unwrap();
+        );
 
         let call_count: i64 = conn
             .query_row(
@@ -407,8 +372,7 @@ def run():
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(stats.indexed, 1);
         assert_eq!(foreign_keys, 1);
-        // Seven core indexes plus idx_asset_refs_src from the config layer.
-        assert_eq!(index_count, 8);
+        assert_eq!(index_count as usize, graphdb::SECONDARY_INDEX_COUNT);
         assert_eq!(violation_count, 0);
     }
 
@@ -416,12 +380,6 @@ def run():
     fn typescript_receiver_type_inference() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.ts', 'h1', 'typescript', 100, 0)",
-            [],
-        )
-        .unwrap();
 
         let src = b"\
 class UserService {
@@ -432,7 +390,7 @@ export function run() {
   svc.getUser('1');
 }
 ";
-        typescript::parse_typescript_file(&conn, "a.ts", src, false).unwrap();
+        write_fixture(&conn, "a.ts", src);
 
         let raw: String = conn
             .query_row(
@@ -448,12 +406,6 @@ export function run() {
     fn javascript_receiver_type_inference_and_calls() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.js', 'h1', 'javascript', 100, 0)",
-            [],
-        )
-        .unwrap();
 
         let src = b"\
 class UserService {
@@ -466,7 +418,7 @@ export function run() {
 }
 function helper() { return 2; }
 ";
-        typescript::parse_javascript_file(&conn, "a.js", src).unwrap();
+        write_fixture(&conn, "a.js", src);
 
         let classes: i64 = conn
             .query_row(
@@ -498,12 +450,6 @@ function helper() { return 2; }
     fn jsx_file_parses_with_javascript_grammar() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
-             VALUES ('a.jsx', 'h1', 'jsx', 100, 0)",
-            [],
-        )
-        .unwrap();
 
         let src = b"\
 import { render } from './dom.js';
@@ -514,7 +460,7 @@ export function Card({ title }) {
 
 render(<Card title=\"x\" />);
 ";
-        typescript::parse_javascript_file(&conn, "a.jsx", src).unwrap();
+        write_fixture(&conn, "a.jsx", src);
 
         let file_node: i64 = conn
             .query_row(
@@ -618,9 +564,7 @@ render(<Card title=\"x\" />);
             )
             .unwrap();
         assert_eq!(foreign_keys, 1);
-        // Seven core indexes plus idx_asset_refs_src; the bulk path drops and
-        // recreates only the seven, leaving the asset index untouched.
-        assert_eq!(index_count, 8);
+        assert_eq!(index_count as usize, graphdb::SECONDARY_INDEX_COUNT);
         assert_eq!(violations, 0);
 
         let rerun = index_repository(&conn, &root).unwrap();
@@ -632,5 +576,37 @@ render(<Card title=\"x\" />);
         assert_eq!(fts_after, symbol_nodes);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn manifest_and_rust_fixtures_flow_through_the_shared_writer() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        write_fixture(&conn, "Cargo.toml", b"[dependencies]\nanyhow = \"1.0\"\n");
+        write_fixture(&conn, "requirements.txt", b"flask>=2.0\n");
+        write_fixture(&conn, "m.rs", b"pub struct Widget;\nimpl Widget {\n    pub fn build(&self) -> u32 { 1 }\n}\npub fn main() { let w = Widget; let _ = w; }\nuse std::collections::HashMap;\n");
+
+        let assets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM asset_refs", [], |row| row.get(0))
+            .unwrap();
+        let rust_class: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'class' AND name = 'Widget'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let rust_use: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM imports WHERE file_path = 'm.rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assets, 2);
+        assert_eq!(rust_class, 1);
+        assert_eq!(rust_use, 1);
+        let _ = lang::LANGUAGE_CONFIG;
     }
 }

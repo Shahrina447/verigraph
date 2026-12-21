@@ -105,19 +105,19 @@ pub struct HotspotParams {
 }
 
 fn default_budget() -> usize {
-    1200
+    lang::tuning::DEFAULT_SLICE_BUDGET
 }
 fn default_hops() -> usize {
-    2
+    lang::tuning::DEFAULT_SLICE_HOPS
 }
 fn default_limit() -> usize {
-    10
+    lang::tuning::DEFAULT_SEARCH_LIMIT
 }
 fn default_analysis_limit() -> usize {
-    50
+    lang::tuning::DEFAULT_ANALYSIS_LIMIT
 }
 fn default_trace_depth() -> usize {
-    3
+    lang::tuning::DEFAULT_TRACE_DEPTH
 }
 fn default_true() -> bool {
     true
@@ -273,7 +273,7 @@ impl VerigraphServer {
             )
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let fts_hits: Vec<SearchHit> = fts_stmt
-            .query_map(params![fts_query, 25i64], |r| {
+            .query_map(params![fts_query, lang::tuning::FTS_FUSION_CANDIDATES], |r| {
                 Ok(SearchHit {
                     node_id: r.get(0)?,
                     kind: r.get(1)?,
@@ -333,7 +333,7 @@ impl VerigraphServer {
                 let mut candidates: Vec<String> = Vec::new();
                 #[cfg(feature = "fastembed")]
                 candidates.push(hybrid::FASTEMBED_MODEL.to_string());
-                candidates.push("nomic-embed-text".to_string());
+                candidates.push(hybrid::OLLAMA_MODEL_DEFAULT.to_string());
                 candidates.extend(available_models.iter().cloned());
                 let model_name: String = params
                     .model
@@ -344,7 +344,7 @@ impl VerigraphServer {
                             .into_iter()
                             .find(|candidate| available_models.contains(candidate))
                     })
-                    .unwrap_or_else(|| "nomic-embed-text".to_string());
+                    .unwrap_or_else(|| hybrid::OLLAMA_MODEL_DEFAULT.to_string());
 
                 let mut query_vec: Option<Vec<f32>> = None;
 
@@ -506,35 +506,33 @@ impl VerigraphServer {
             .map(|p| format!("{}%", p))
             .unwrap_or_else(|| "%".to_string());
 
-        let sql = "
-            SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line,
-                   (SELECT COUNT(*) FROM edges e WHERE e.src_id = n.id AND e.kind = 'calls') AS outbound
+        let sql = format!(
+            r#"SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line,
+                   (SELECT COUNT(*) FROM edges e WHERE e.src_id = n.id AND e.kind = '{calls}') AS outbound
             FROM nodes n
-            WHERE n.kind IN ('func', 'class')
+            WHERE n.kind IN ('{func}', '{class}')
               AND n.file_path LIKE ?1
-              AND (?2 = 0 OR (
-                  n.file_path NOT LIKE '%tests/%'
-                  AND n.file_path NOT LIKE '%test\\_%' ESCAPE '\\'
-                  AND n.file_path NOT LIKE '%__tests__/%'
-                  AND n.file_path NOT LIKE '%.test.%'
-                  AND n.file_path NOT LIKE '%.spec.%'
-                  AND n.file_path NOT LIKE '%/bench/%'
-                  AND n.file_path NOT LIKE '%/benchmark/%'
-              ))
+              AND (?2 = 0 OR ({exclusion}))
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
                   WHERE e.dst_id = n.id
-                    AND e.kind IN ('calls', 'inherits', 'symbol_import')
+                    AND e.kind IN ('{calls}', '{inherits}', '{symbol_import}')
               )
-              AND n.name NOT LIKE '\\_\\_%\\_\\_' ESCAPE '\\'
-              AND n.name NOT LIKE 'test\\_%' ESCAPE '\\'
+              AND n.name NOT LIKE '\_\_%\_\_' ESCAPE '\'
+              AND n.name NOT LIKE 'test\_%' ESCAPE '\'
               AND n.name NOT IN ('main', 'setup', 'teardown')
             ORDER BY n.file_path, n.start_line
-            LIMIT ?3
-        ";
+            LIMIT ?3"#,
+            calls = lang::kinds::EDGE_CALLS,
+            func = lang::kinds::NODE_FUNC,
+            class = lang::kinds::NODE_CLASS,
+            inherits = lang::kinds::EDGE_INHERITS,
+            symbol_import = lang::kinds::EDGE_SYMBOL_IMPORT,
+            exclusion = graphdb::sql::TEST_PATH_EXCLUSION,
+        );
 
         let mut stmt = conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let rows = stmt
@@ -590,17 +588,17 @@ impl VerigraphServer {
             .map(|p| format!("{}%", p))
             .unwrap_or_else(|| "%".to_string());
 
-        let sql = "
-            WITH inbound AS (
+        let sql = format!(
+            r#"WITH inbound AS (
                 SELECT dst_id AS id, COUNT(*) AS cnt
                 FROM edges
-                WHERE kind IN ('calls', 'inherits')
+                WHERE kind IN ('{calls}', '{inherits}')
                 GROUP BY dst_id
             ),
             outbound AS (
                 SELECT src_id AS id, COUNT(*) AS cnt
                 FROM edges
-                WHERE kind IN ('calls', 'inherits')
+                WHERE kind IN ('{calls}', '{inherits}')
                 GROUP BY src_id
             )
             SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line,
@@ -610,15 +608,19 @@ impl VerigraphServer {
             FROM nodes n
             LEFT JOIN inbound i ON i.id = n.id
             LEFT JOIN outbound o ON o.id = n.id
-            WHERE n.kind IN ('func', 'class')
+            WHERE n.kind IN ('{func}', '{class}')
               AND n.file_path LIKE ?1
               AND (COALESCE(i.cnt, 0) + COALESCE(o.cnt, 0)) >= ?2
             ORDER BY fan_in DESC, total_degree DESC
-            LIMIT ?3
-        ";
+            LIMIT ?3"#,
+            calls = lang::kinds::EDGE_CALLS,
+            inherits = lang::kinds::EDGE_INHERITS,
+            func = lang::kinds::NODE_FUNC,
+            class = lang::kinds::NODE_CLASS,
+        );
 
         let mut stmt = conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let rows = stmt
@@ -694,17 +696,18 @@ fn trace_direction(
             continue;
         }
 
+        let calls_kind = lang::kinds::EDGE_CALLS;
         let sql = if direction == "inbound" {
-            "SELECT n.id, n.qualified_name, n.file_path
+            format!("SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.src_id
-             WHERE e.dst_id = ?1 AND e.kind = 'calls' AND e.is_semantic = 1"
+             WHERE e.dst_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1")
         } else {
-            "SELECT n.id, n.qualified_name, n.file_path
+            format!("SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.dst_id
-             WHERE e.src_id = ?1 AND e.kind = 'calls' AND e.is_semantic = 1"
+             WHERE e.src_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1")
         };
 
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let neighbors: Vec<(String, String, String)> = stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .filter_map(|r| r.ok())

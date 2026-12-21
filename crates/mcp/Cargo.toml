@@ -5,18 +5,20 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
+graphdb = { path = "../graphdb" }
+indexer = { path = "../indexer" }
+lang = { path = "../lang" }
+notify = "9.0.0"
+resolver = { path = "../resolver" }
 rmcp.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
-xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
-indexer = { path = "../indexer" }
-resolver = { path = "../resolver" }
 slicer = { path = "../slicer" }
-verifier = { path = "../verifier" }
-notify = "9.0.0"
+tokio.workspace = true
 ureq = { version = "3", features = ["json"], optional = true }
+verifier = { path = "../verifier" }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 fastembed = { version = "8.0.0", default-features = false, features = [
     "hf-hub-native-tls",
     "ort-download-binaries-native-tls",

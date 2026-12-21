@@ -5,14 +5,16 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
+graphdb = { path = "../graphdb" }
 ignore.workspace = true
-rusqlite.workspace = true
-tree-sitter.workspace = true
-tree-sitter-python.workspace = true
-tree-sitter-rust.workspace = true
-slicer = { path = "../slicer" }
-serde.workspace = true
-xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
-tree-sitter-typescript = "0.23.2"
+lang = { path = "../lang" }
 rayon = "1.12.0"
+rusqlite.workspace = true
+serde_json.workspace = true
+toml = "0.9.5"
+tree-sitter.workspace = true
 tree-sitter-javascript = "0.25.0"
+tree-sitter-python.workspace = true
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

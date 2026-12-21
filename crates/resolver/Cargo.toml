@@ -5,8 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
+graphdb = { path = "../graphdb" }
+lang = { path = "../lang" }
 protobuf = "3.7.2"
 rusqlite.workspace = true
-serde_json.workspace = true
 scip = "0.10.0"
+serde_json.workspace = true
 slicer = { path = "../slicer" }

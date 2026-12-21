@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
+graphdb = { path = "../graphdb" }
+lang = { path = "../lang" }
 rusqlite.workspace = true
 serde.workspace = true
 tiktoken-rs = { version = "0.12.1", optional = true }
