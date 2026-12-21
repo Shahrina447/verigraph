@@ -141,8 +141,18 @@ pub fn slice_multi(
     let mut dropped_neighbors = 0usize;
     let mut nodes: Vec<SlicedNode> = Vec::new();
 
+    // When configs are requested, reserve their sub-budget upfront so the
+    // semantic neighbor packing never consumes tokens the config block needs.
+    // This guarantees total used_tokens <= budget_tokens regardless of what
+    // the config section appends.
+    let semantic_budget = if include_configs {
+        budget_tokens.saturating_sub(lang::tuning::CONFIG_SUB_BUDGET_TOKENS)
+    } else {
+        budget_tokens
+    };
+
     for (raw, hop, direction) in candidates {
-        let remaining = budget_tokens.saturating_sub(used_tokens);
+        let remaining = semantic_budget.saturating_sub(used_tokens);
 
         // Choose zoom level based on hop distance & remaining budget
         let (zoom, content) = if hop == 0 {
@@ -169,7 +179,7 @@ pub fn slice_multi(
         };
 
         let tokens = estimate_tokens(&content);
-        if hop > 0 && used_tokens + tokens > budget_tokens {
+        if hop > 0 && used_tokens + tokens > semantic_budget {
             dropped_neighbors += 1;
             continue;
         }
