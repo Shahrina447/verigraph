@@ -46,7 +46,7 @@ Measured on **Intel Core i7-9850H (12 threads, 2.60 GHz), Latitude 5401, Ubuntu 
 |---|---|---|---|---|---|---|
 | **psf/requests** | Python | 40 | 0.06 s | 0.01 s | 0.05 s | **0.13 s** |
 | **django/django** | Python + JS | 3,056 | 0.73 s | 0.59 s | 3.80 s | **5.33 s** |
-| **n8n-io/n8n** | TypeScript + JS | 29,414 | 5.49 s | 5.01 s | 32.65 s | **44.8 s** |
+| **n8n-io/n8n** | TypeScript + JS | 29,402 | 5.49 s | 5.01 s | 32.65 s | **44.8 s** |
 | **awesome-rust** | Rust | 5 | 0.02 s | 0.00 s | 0.01 s | **0.03 s** |
 | **verigraph (self)** | Rust + Python | 39 | 0.14 s | 0.01 s | 0.03 s | **0.19 s** |
 
@@ -73,9 +73,9 @@ The hash-check path (XXH3-64) detects no changes, prints `No changed files; skip
 
 | Repository | Nodes | Semantic edges | Calls | Imports | Inherits | Asset refs |
 |---|---|---|---|---|---|---|
-| requests | 815 | 1,043 | 699 | 106 | 40 | 11 |
-| django | 45,360 | 65,300 | 38,769 | 8,776 | 5,412 | 19 |
-| n8n | 150,210 | 252,221 | 114,746 | 58,299 | 1,314 | 5,246 |
+| requests | 815 | 1,042 | 699 | 105 | 40 | 11 |
+| django | 45,360 | 65,179 | 38,655 | 8,770 | 5,411 | 19 |
+| n8n | 150,162 | 251,453 | 114,088 | 58,245 | 1,313 | 5,246 |
 | awesome-rust | 47 | 17 | 17 | — | — | 18 |
 | verigraph (self) | 288 | 190 | 161 | 20 | — | 63 |
 
@@ -194,7 +194,7 @@ Agents typically follow a three-step pattern: `search_symbol` to discover exact 
 | `symbol_import` | Import of a specific named symbol | 1 | 0.9 / 1.0 |
 | `inherits` | Class extends or implements another | 1 | 0.9 / 1.0 |
 
-All semantic edges carry `is_semantic = 1` and are included in BFS slicing and B1 accuracy scoring. The `is_semantic` column is computed from edge kind at insert time — adding a new non-semantic kind requires no schema migration.
+All semantic edges carry `is_semantic = 1` and are included in BFS slicing and B1 accuracy scoring. Self-referential semantic edges — recursive calls, self-inherits, and module self symbol-imports — are dropped at the single insert layer, so dead-code inbound degree can never be satisfied by a self-loop. The `is_semantic` column is computed from edge kind at insert time — adding a new non-semantic kind requires no schema migration.
 
 ---
 
@@ -217,6 +217,7 @@ verigraph (binary — src/main.rs)
 │   ├── python.rs      — tree-sitter-python → ParsedFile
 │   ├── typescript.rs  — tree-sitter-typescript + tree-sitter-javascript
 │   ├── rust_lang.rs   — tree-sitter-rust
+│   ├── c_lang.rs      — tree-sitter-c (struct/union/enum/typedef, includes)
 │   ├── manifest.rs    — typed TOML/JSON/pip/Dockerfile → AssetRow
 │   ├── binding.rs     — shared receiver-type inference (all languages)
 │   ├── parallel.rs    — rayon chunk-parse → graphdb::flush_batch
@@ -358,11 +359,11 @@ PY
 ./target/release/verigraph verify "src/requests/adapters.py" \
     --repo ../requests --db /tmp/vg_req.db
 
-# ── Unit + integration suite (20 tests) ─────────────────────────────────────
+# ── Unit + integration suite (22 tests) ─────────────────────────────────────
 cargo test --workspace
 ```
 
-The test suite covers Python/TS/JS/JSX receiver-type inference, `async def` indexing, duplicate-node non-cascade, parallel-path FTS invariants and skip-rerun, Cargo/pyproject/requirements/package.json typed manifest parsing, recursive inheritance BFS, SCIP fallback, MCP stdio protocol smoke test, watcher live-reindex smoke test, and the full E2E pipeline (index → resolve → verify → stale-FTS re-index check).
+The test suite covers C struct/typedef/include/call mapping and header/source sibling resolution, Python/TS/JS/JSX receiver-type inference, `async def` indexing, duplicate-node non-cascade, parallel-path FTS invariants and skip-rerun, Cargo/pyproject/requirements/package.json typed manifest parsing, recursive inheritance BFS, SCIP fallback, MCP stdio protocol smoke test, watcher live-reindex smoke test, and the full E2E pipeline (index → resolve → verify → stale-FTS re-index check).
 
 ---
 
@@ -376,6 +377,7 @@ The test suite covers Python/TS/JS/JSX receiver-type inference, `async def` inde
 | JavaScript | tree-sitter-javascript | Covers JSX natively; `mjs`/`cjs`/`js` |
 | JSX | tree-sitter-javascript | Same grammar, routed by extension |
 | Rust | tree-sitter-rust | struct/enum/trait → class, impl blocks, `use` declarations, macros skipped |
+| C / headers | tree-sitter-c | struct/union/enum/typedef → class, `function_definition` → func (prototypes skipped), local `#include "…"` resolves header-first with sibling-`.c` symbol fallback, system `<…>` includes excluded, `static` stays file-scoped, build dirs skipped |
 
 Manifest files (`Cargo.toml`, `pyproject.toml`, `requirements*.txt`, `package.json`, `Dockerfile`) are parsed with typed deserializers, not tree-sitter, and produce `asset_refs` rows only.
 

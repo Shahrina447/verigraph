@@ -147,7 +147,11 @@ impl ModuleIndex {
         // Relative specifiers: one shared algorithm for every language.
         // For TS/JS: `./foo`, `../bar`, `../../baz` are path-like.
         // For Python: `.foo` or `..foo` use leading dots as hop count.
-        let is_relative_path = module_path.starts_with("./") || module_path.starts_with("../");
+        // C includes ("util.h", "../lib/util.h") are path-like even without
+        // an explicit ./ prefix; force them through the same segment walk.
+        let is_relative_path = module_path.starts_with("./")
+            || module_path.starts_with("../")
+            || lang::is_c_path(from_file);
         let (leading_dots, dotted_rest) = split_leading_dots(module_path);
 
         // Parse the specifier into a final path by walking segments.
@@ -169,6 +173,8 @@ impl ModuleIndex {
                             .or_else(|| other.strip_suffix(".jsx"))
                             .or_else(|| other.strip_suffix(".mjs"))
                             .or_else(|| other.strip_suffix(".cjs"))
+                            .or_else(|| other.strip_suffix(".h"))
+                            .or_else(|| other.strip_suffix(".c"))
                             .unwrap_or(other);
                         segments.push(bare.to_string());
                     }
@@ -236,6 +242,31 @@ impl ModuleIndex {
             }
             out.push(format!("crates/{base}/src/lib.rs"));
             out.push(format!("{base}/src/lib.rs"));
+            return out;
+        }
+        if lang::is_c_path(from_file) {
+            // Header-first pairing across every layout root: all `.h` variants
+            // precede any `.c` variant, so file-level import edges land on the
+            // header when one exists. The sibling `.c` candidates carry the
+            // symbol-definition node when the header only declares it, and an
+            // `include/…` base also probes its `src/…` twin for layouts that
+            // split public headers from implementation sources.
+            let mut out = vec![
+                format!("{base}.h"),
+                format!("include/{base}.h"),
+                format!("src/{base}.h"),
+                format!("{base}.c"),
+                format!("src/{base}.c"),
+                format!("include/{base}.c"),
+            ];
+            if let Some(stripped) = base.strip_prefix("include/") {
+                out.push(format!("src/{stripped}.c"));
+                out.push(format!("src/{stripped}.h"));
+            }
+            if let Some(stripped) = base.strip_prefix("src/") {
+                out.push(format!("include/{stripped}.h"));
+                out.push(format!("{stripped}.c"));
+            }
             return out;
         }
         if lang::is_module_style_path(from_file) {

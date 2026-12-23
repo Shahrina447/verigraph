@@ -4,6 +4,7 @@
 //! that touch the database during indexing.
 
 pub mod binding;
+pub mod c_lang;
 pub mod manifest;
 pub mod parallel;
 pub mod parallel_parse;
@@ -77,6 +78,22 @@ impl LanguageParser for JsxParser {
     }
 }
 
+pub struct CParser;
+impl LanguageParser for CParser {
+    fn extension(&self) -> &'static str { "c" }
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        c_lang::parse_c_file(rel_path, source)
+    }
+}
+
+pub struct HeaderParser;
+impl LanguageParser for HeaderParser {
+    fn extension(&self) -> &'static str { "h" }
+    fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
+        c_lang::parse_c_file(rel_path, source)
+    }
+}
+
 pub struct RustParser;
 impl LanguageParser for RustParser {
     fn extension(&self) -> &'static str { "rs" }
@@ -96,6 +113,8 @@ pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
         "js" | "mjs" | "cjs" => Some(Box::new(JavaScriptParser)),
         "jsx" => Some(Box::new(JsxParser)),
         "rs"  => Some(Box::new(RustParser)),
+        "c"   => Some(Box::new(CParser)),
+        "h"   => Some(Box::new(HeaderParser)),
         _ => None,
     }
 }
@@ -181,7 +200,16 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
             .to_string_lossy()
             .replace('\\', "/");
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if lang::is_indexed_extension(ext) || manifest::is_manifest(&rel) {
+        // Skip build artifacts and C/C++ build directories that gitignore may
+        // not cover in vendored checkouts.
+        let skip_artifact = rel.split('/').any(|segment| {
+            segment == "build"
+                || segment.starts_with("cmake-build-")
+                || segment == "CMakeFiles"
+                || segment == ".deps"
+                || segment == "autom4te.cache"
+        });
+        if !skip_artifact && (lang::is_indexed_extension(ext) || manifest::is_manifest(&rel)) {
             candidates.push(rel);
         }
     }
@@ -576,6 +604,49 @@ render(<Card title=\"x\" />);
         assert_eq!(fts_after, symbol_nodes);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn c_source_maps_structs_functions_includes_and_calls() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let src = b"#include <stdio.h>\n#include \"util.h\"\n#include \"../lib/extra.h\"\n\ntypedef struct Point { int x; int y; } PointT;\n\nstatic int helper(int v) { return v + 1; }\n\nint run(int n) {\n    PointT p = {0};\n    int r = helper(n);\n    return r;\n}\n";
+        write_fixture(&conn, "src/main.c", src);
+
+        let funcs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'func' AND name IN ('helper', 'run')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let classes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE kind = 'class' AND name = 'PointT'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let includes: Vec<String> = conn
+            .prepare("SELECT module_path FROM imports WHERE file_path = 'src/main.c' ORDER BY module_path")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        let call_refs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE file_path = 'src/main.c' AND kind = 'calls'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(funcs, 2);
+        assert_eq!(classes, 1);
+        // System header excluded; both local includes kept extension-ful.
+        assert_eq!(includes, vec!["../lib/extra.h".to_string(), "util.h".to_string()]);
+        assert!(call_refs >= 1, "expected call ref from helper()");
     }
 
     #[test]

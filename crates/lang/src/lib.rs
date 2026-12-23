@@ -28,6 +28,7 @@ pub const LANGUAGES: &[LangSpec] = &[
     LangSpec { extensions: &["js", "mjs", "cjs"], language: "javascript", fence: "js", module_style: true },
     LangSpec { extensions: &["jsx"], language: "jsx", fence: "jsx", module_style: true },
     LangSpec { extensions: &["rs"], language: "rust", fence: "rust", module_style: true },
+    LangSpec { extensions: &["c", "h"], language: "c", fence: "c", module_style: false },
 ];
 
 /// Every extension Verigraph parses, from the registry alone.
@@ -108,6 +109,7 @@ pub const LANGUAGE_TSX: &str = "tsx";
 pub const LANGUAGE_JAVASCRIPT: &str = "javascript";
 pub const LANGUAGE_JSX: &str = "jsx";
 pub const LANGUAGE_RUST: &str = "rust";
+pub const LANGUAGE_C: &str = "c";
 pub const LANGUAGE_CONFIG: &str = "config";
 
 // ---------------------------------------------------------------------------
@@ -186,6 +188,11 @@ pub mod tuning {
 }
 
 /// Directory names never indexed or watched, regardless of gitignore state.
+/// True when a repo-relative path belongs to the C family (.c/.h).
+pub fn is_c_path(path: &str) -> bool {
+    path.ends_with(".c") || path.ends_with(".h")
+}
+
 pub const IGNORED_DIR_NAMES: &[&str] = &[
     ".git", "__pycache__", ".venv", "venv", "node_modules", "target",
 ];

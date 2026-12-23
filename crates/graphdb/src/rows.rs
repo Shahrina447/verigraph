@@ -348,6 +348,11 @@ pub fn insert_edge(
     confidence: f64,
     source_tier: &str,
 ) -> Result<()> {
+    // Self-loops carry no traversal information and inflate inbound degree
+    // (dead-code detection), so they are never stored.
+    if src_id == dst_id {
+        return Ok(());
+    }
     conn.prepare_cached(sql::EDGE_INSERT)?
         .execute(params![
             src_id,
@@ -371,6 +376,11 @@ pub fn insert_edge_no_meta(
     confidence: f64,
     source_tier: &str,
 ) -> Result<()> {
+    // Self-loops carry no traversal information and inflate inbound degree
+    // (dead-code detection), so they are never stored.
+    if src_id == dst_id {
+        return Ok(());
+    }
     conn.prepare_cached(sql::EDGE_INSERT_NO_META)?
         .execute(params![
             src_id,

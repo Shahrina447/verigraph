@@ -61,6 +61,22 @@ pub fn slice_multi(
         }
     }
 
+    // Hoist the two BFS edge statements out of the per-node loop: they are
+    // chosen once per call and re-bound per node, never re-planned.
+    let semantic_kinds = format!("'{}', '{}'", kinds::EDGE_CALLS, kinds::EDGE_INHERITS);
+    let out_sql = if include_configs {
+        "SELECT dst_id, kind FROM edges WHERE src_id = ?1".to_string()
+    } else {
+        "SELECT dst_id, kind FROM edges WHERE src_id = ?1 AND is_semantic = 1".to_string()
+    };
+    let in_sql = if include_configs {
+        format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds})")
+    } else {
+        format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds}) AND is_semantic = 1")
+    };
+    let mut out_stmt = conn.prepare_cached(&out_sql)?;
+    let mut in_stmt = conn.prepare_cached(&in_sql)?;
+
     // BFS over verified graph edges (both outgoing and incoming)
     while let Some((node_id, hop, direction)) = queue.pop_front() {
         let Some(raw) = fetch_node(conn, &node_id)? else {
@@ -73,12 +89,6 @@ pub fn slice_multi(
         }
 
         // Outgoing: callees / parents / imports — semantic edges only by default
-        let out_sql = if include_configs {
-            "SELECT dst_id, kind FROM edges WHERE src_id = ?1"
-        } else {
-            "SELECT dst_id, kind FROM edges WHERE src_id = ?1 AND is_semantic = 1"
-        };
-        let mut out_stmt = conn.prepare(&out_sql)?;
         let out_edges: Vec<(String, String)> = out_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -95,17 +105,6 @@ pub fn slice_multi(
         }
 
         // Incoming: callers / subclasses — semantic edges only by default
-        let semantic_kinds = format!(
-            "'{}', '{}'",
-            kinds::EDGE_CALLS,
-            kinds::EDGE_INHERITS,
-        );
-        let in_sql = if include_configs {
-            format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds})")
-        } else {
-            format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds}) AND is_semantic = 1")
-        };
-        let mut in_stmt = conn.prepare(&in_sql)?;
         let in_edges: Vec<(String, String)> = in_stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -211,7 +210,7 @@ pub fn slice_multi(
 
         // Source files of all target nodes (deduplicated).
         let target_files: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
+            let mut stmt = conn.prepare_cached("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
             let mut files: Vec<String> = Vec::new();
             for tid in target_ids {
                 if let Ok(file_path) = stmt.query_row(params![tid], |r| r.get::<_, String>(0)) {
@@ -232,7 +231,7 @@ pub fn slice_multi(
                  ORDER BY ref_kind, ref_key
                  LIMIT 50"
             );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let refs: Vec<(String, String, String, Option<String>)> = stmt
                 .query_map(params_from_iter(target_files.iter().cloned()), |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -286,13 +285,13 @@ pub fn slice_multi(
 
 fn fetch_node(conn: &Connection, node_id: &str) -> Result<Option<RawNode>> {
     Ok(conn
-        .query_row(
+        .prepare_cached(
             "SELECT id, kind, qualified_name, file_path, start_line, end_line,
                     start_byte, end_byte, kb_l0_sig, kb_l1_contract,
                     COALESCE(inbound_count, 0)
              FROM nodes WHERE id = ?1",
-            params![node_id],
-            |r| {
+        )?
+        .query_row(params![node_id], |r| {
                 Ok(RawNode {
                     id: r.get(0)?,
                     kind: r.get(1)?,

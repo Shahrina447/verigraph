@@ -78,21 +78,26 @@ pub fn resolve_edges_with_repo(
 
         let src_file_node = format!("file::{file_path}");
         if let Some(file_id) = &file_target {
-            let inserted = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO edges
-                     (src_id, dst_id, kind, confidence, source_tier, is_semantic)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?
-                .execute(params![
-                    src_file_node,
-                    file_id,
-                    kinds::EDGE_IMPORTS,
-                    kinds::CONF_AST_SCOPE,
-                    kinds::TIER_AST_SCOPE,
-                    kinds::is_semantic(kinds::EDGE_IMPORTS) as i64,
-                ])?;
-            stats.resolved_imports += inserted;
+            // A self-referential import edge (file importing its own module
+            // node) is graph noise — skip it, but keep the import row marked
+            // resolved so subsequent passes do not retry it.
+            if file_id != &src_file_node {
+                let inserted = conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO edges
+                         (src_id, dst_id, kind, confidence, source_tier, is_semantic)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
+                        src_file_node,
+                        file_id,
+                        kinds::EDGE_IMPORTS,
+                        kinds::CONF_AST_SCOPE,
+                        kinds::TIER_AST_SCOPE,
+                        kinds::is_semantic(kinds::EDGE_IMPORTS) as i64,
+                    ])?;
+                stats.resolved_imports += inserted;
+            }
         }
         if let Some(sym_id) = &sym_target {
             db_rows::insert_edge_no_meta(
@@ -131,21 +136,19 @@ pub fn resolve_edges_with_repo(
                 }),
         };
         if let Some(dst_id) = target {
-            let inserted = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO edges
-                     (src_id, dst_id, kind, confidence, source_tier, is_semantic)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?
-                .execute(params![
-                    src_id,
-                    dst_id,
+            // Route through the guarded writer: a class inheriting itself is
+            // graph noise and would inflate dead-code inbound degree.
+            if src_id != dst_id {
+                db_rows::insert_edge_no_meta(
+                    conn,
+                    &src_id,
+                    &dst_id,
                     kinds::EDGE_INHERITS,
                     kinds::CONF_AST_SCOPE,
                     kinds::TIER_AST_SCOPE,
-                    kinds::is_semantic(kinds::EDGE_INHERITS) as i64,
-                ])?;
-            stats.resolved_inherits += inserted;
+                )?;
+                stats.resolved_inherits += 1;
+            }
         } else {
             stats.dropped_external_or_ambiguous += 1;
         }
@@ -204,9 +207,10 @@ fn resolve_call(
     file_path: &str,
     enclosing_class: Option<&str>,
 ) -> Result<Option<String>> {
-    let (head, attr) = match raw_symbol.split_once('.') {
+    let normalized = raw_symbol.replace("->", ".");
+    let (head, attr) = match normalized.split_once('.') {
         Some((h, a)) => (h.trim(), Some(a.trim())),
-        None => (raw_symbol.trim(), None),
+        None => (normalized.trim(), None),
     };
 
     // self.method() / cls.method() / this.method()
@@ -313,6 +317,38 @@ fn find_imported_target(
     head: &str,
     attr: Option<&str>,
 ) -> Result<Option<String>> {
+    // C includes import every symbol the header (and its sibling source)
+    // defines: there is no per-symbol import row to match `head` against.
+    // Instead, walk the file's included modules and resolve the symbol inside
+    // each candidate — header-first, falling back to the sibling `.c` node.
+    if lang::is_c_path(file_path) {
+        let target_sym = attr
+            .map(str::to_string)
+            .unwrap_or_else(|| head.trim_end_matches("()").to_string());
+        if !target_sym.is_empty() {
+            let modules: Vec<String> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT DISTINCT module_path FROM imports WHERE file_path = ?1",
+                )?;
+                let rows = stmt.query_map(params![file_path], |r| r.get::<_, String>(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for module_path in modules {
+                if let Some(id) = resolve_module_symbol(
+                    conn,
+                    index,
+                    file_path,
+                    &module_path,
+                    Some(&target_sym),
+                    0,
+                )? {
+                    return Ok(Some(id));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
     // Every import row this head can denote: alias, symbol, or module path.
     let rows: Vec<(String, Option<String>)> = {
         let mut stmt = conn.prepare_cached(
@@ -453,6 +489,57 @@ fn resolve_module_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_include_resolves_across_header_and_source_sibling() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at) VALUES
+             ('src/util.h', 'h1', 'c', 10, 0),
+             ('src/util.c', 'h2', 'c', 10, 0),
+             ('src/main.c', 'h3', 'c', 10, 0);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract) VALUES
+             ('file::src/util.h', 'file', 'util.h', 'src/util.h', 'src/util.h', 1, 1, 0, 10, 'module src/util.h', ''),
+             ('file::src/util.c', 'file', 'util.c', 'src/util.c', 'src/util.c', 1, 1, 0, 10, 'module src/util.c', ''),
+             ('file::src/main.c', 'file', 'main.c', 'src/main.c', 'src/main.c', 1, 1, 0, 10, 'module src/main.c', ''),
+             ('src/util.c::helper', 'func', 'helper', 'src.util.helper', 'src/util.c', 1, 3, 0, 10, 'static int helper(int v)', ''),
+             ('src/main.c::run',     'func', 'run',     'src.main.run',     'src/main.c', 1, 5, 0, 10, 'int run(int n)', '');",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO imports (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
+             VALUES ('src/main.c', 'util.h', NULL, NULL, 0, 0, 2);
+             INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line, enclosing_class)
+             VALUES ('src/main.c::run', 'helper', 'calls', 'src/main.c', 4, NULL);",
+        )
+        .unwrap();
+
+        let stats = resolve_edges(&conn).unwrap();
+        assert_eq!(stats.resolved_imports, 1, "file-level include edge to src/util.h");
+        assert_eq!(stats.resolved_calls, 1, "call resolves to sibling src/util.c::helper");
+
+        let call_dst: String = conn
+            .query_row(
+                "SELECT dst_id FROM edges WHERE src_id = 'src/main.c::run' AND kind = 'calls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(call_dst, "src/util.c::helper");
+        let import_dst: String = conn
+            .query_row(
+                "SELECT dst_id FROM edges WHERE kind = 'imports' AND src_id = 'file::src/main.c'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(import_dst, "file::src/util.h");
+    }
 
     #[test]
     fn recursive_inheritance_resolves_grandparent_method() {

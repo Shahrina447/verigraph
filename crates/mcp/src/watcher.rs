@@ -23,16 +23,13 @@ fn is_watchable_file(path: &Path) -> bool {
         return false;
     }
     let ext = path.extension().and_then(|e| e.to_str());
-    if matches!(ext, Some("py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs")) {
+    if ext.is_some_and(lang::is_indexed_extension) {
         return true;
     }
     // Manifest/config files indexed into asset_refs also need re-index on save.
-    let name = path.file_name().and_then(|n| n.to_str());
-    let is_manifest = matches!(
-        name,
-        Some("Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile")
-    ) || name.is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt"));
-    is_manifest
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(indexer::manifest::is_manifest)
 }
 
 /// Spawns a background file watcher that keeps the SQLite graph fresh.
