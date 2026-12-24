@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+src/zmalloc.c::zfree,110,21,354723,1200,99.7,37,453
+src/zmalloc.c::zmalloc,80,21,354723,1198,99.7,24,348
+src/server.c::mstime,73,12,572100,1195,99.8,13,266
+src/zset_btree.c::zsetBtreeTest,59,1,68359,1200,98.2,36,145
+src/server.c::commandTimeSnapshot,55,15,713239,1197,99.8,20,270
+src/listpack.c::listpackTest,52,3,50871,1200,97.6,21,113
+src/adlist.c::listNext,44,2,115513,1198,99.0,29,104
+src/adlist.c::listRewind,44,2,115513,1196,99.0,30,103
+src/cluster_legacy.c::clusterProcessPacket,42,5,236822,1196,99.5,25,168
+src/dict.c::dictTest,40,2,51409,1199,97.7,39,242
