@@ -14,12 +14,16 @@ conn.row_factory = sqlite3.Row
 def format_endpoint(node_id: str, kind: str, file_path: str) -> str:
     if kind == "file":
         return file_path
-    # node_id is "path/to/file.py::Symbol" or "path/to/file.py::ClassName.method"
     sym = node_id.split("::", 1)[1] if "::" in node_id else node_id
     if kind == "func":
         b1_kind = "method" if "." in sym else "function"
     elif kind == "class":
         b1_kind = "class"
+    elif kind in ("interface", "type"):
+        # SCIP records TS interfaces/type aliases as "class:" in B1 ground truth
+        b1_kind = "class"
+    elif kind == "field":
+        b1_kind = "field"
     else:
         b1_kind = kind
     return f"{file_path}::{b1_kind}:{sym}"

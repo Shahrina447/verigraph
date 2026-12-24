@@ -122,6 +122,7 @@ pub mod kinds {
     pub const NODE_FUNC: &str = "func";
     pub const NODE_INTERFACE: &str = "interface";
     pub const NODE_TYPE: &str = "type";
+    pub const NODE_FIELD: &str = "field";   // exported const / module-level variable
     pub const NODE_CONFIG: &str = "config";
 
     pub const EDGE_CALLS: &str = "calls";

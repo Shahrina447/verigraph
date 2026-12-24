@@ -427,10 +427,42 @@ fn resolve_module_symbol(
             }
             match symbol_name {
                 Some(sym) => {
+                    // Direct lookup: file::ClassName.method
                     if let Some(id) = find_node(conn, &format!("{cand}::{sym}"))? {
                         return Ok(Some(id));
                     }
+                    // Dotted symbol (e.g. "BinaryHeap.push"): resolve the class
+                    // node first to find which file defines it, then look up the
+                    // method in that file. This handles cross-package calls where
+                    // the barrel exports the class but not its methods.
+                    if let Some((class_part, method_part)) = sym.split_once('.') {
+                        // Try resolving the class in this candidate file
+                        let class_node = find_node(conn, &format!("{cand}::{class_part}"))
+                            .ok()
+                            .flatten()
+                            .or_else(|| {
+                                // Also check via barrel wildcard below
+                                None
+                            });
+                        if let Some(class_id) = class_node {
+                            // class_id is "some/file.ts::ClassName"
+                            if let Some((class_file, _)) = class_id.split_once("::") {
+                                let method_id = format!("{class_file}::{sym}");
+                                if let Some(id) = find_node(conn, &method_id)? {
+                                    return Ok(Some(id));
+                                }
+                            }
+                        }
+                    }
                     if is_barrel(&cand) {
+                        // For dotted symbols like "BinaryHeap.push", look up
+                        // the class part in the barrel's named re-exports first.
+                        let barrel_sym = if let Some((class_part, _)) = sym.split_once('.') {
+                            class_part
+                        } else {
+                            sym
+                        };
+
                         // Named re-export inside the barrel module.
                         if let Some((next_mod, next_sym)) = conn
                             .prepare_cached(
@@ -439,7 +471,7 @@ fn resolve_module_symbol(
                                    AND (alias = ?2 OR symbol_name = ?2)
                                  LIMIT 1",
                             )?
-                            .query_row(params![cand, sym], |r| {
+                            .query_row(params![cand, barrel_sym], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, Option<String>>(1)?,
@@ -447,6 +479,7 @@ fn resolve_module_symbol(
                             })
                             .optional()?
                         {
+                            // Resolve with original sym (not barrel_sym) to get Class.method
                             return resolve_module_symbol(
                                 conn,
                                 index,

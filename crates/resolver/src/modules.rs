@@ -30,7 +30,9 @@ pub struct TsConfigPaths {
 
 /// Parse `tsconfig.json` compilerOptions (comments stripped, `paths`
 /// wildcards handled for trailing-`*` prefixes). Missing/invalid files yield
-/// an empty mapping set.
+/// an empty mapping set. Also discovers `package.json` exports with the
+/// `excalidraw-source` condition in monorepos (e.g. `@excalidraw/common` →
+/// `packages/common/src/index.ts`).
 pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
     let Some(root) = repo_root else {
         return TsConfigPaths::default();
@@ -62,6 +64,8 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
     let base_url = if raw_base_url == "." { String::new() } else { raw_base_url.to_string() };
 
     let mut mappings = Vec::new();
+
+    // 1. Explicit compilerOptions.paths entries
     if let Some(paths) = options.get("paths").and_then(|v| v.as_object()) {
         for (pattern, targets) in paths {
             if let Some(arr) = targets.as_array() {
@@ -75,6 +79,66 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
             }
         }
     }
+
+    // 2. Discover monorepo packages via packages/*/package.json.
+    //    Priority: "excalidraw-source"/"source" condition in exports → then
+    //    convention: packages/<pkg>/src/index.ts (covers pinned older commits
+    //    that don't yet ship the custom condition).
+    if let Ok(packages_dir) = std::fs::read_dir(root.join("packages")) {
+        for entry in packages_dir.flatten() {
+            let pkg_json_path = entry.path().join("package.json");
+            let Ok(pkg_raw) = std::fs::read_to_string(&pkg_json_path) else { continue };
+            let Ok(pkg_val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) else { continue };
+
+            let pkg_name = pkg_val.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if pkg_name.is_empty() { continue; }
+
+            let rel_dir = entry.path()
+                .strip_prefix(root)
+                .unwrap_or(entry.path().as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            // Try exports["excalidraw-source" / "source"] first
+            let source_path = pkg_val.get("exports")
+                .and_then(|e| e.get("."))
+                .and_then(|e| {
+                    e.get("excalidraw-source")
+                        .or_else(|| e.get("source"))
+                        .or_else(|| e.get("types"))  // fallback: types points at src
+                })
+                .and_then(|v| v.as_str())
+                .and_then(|s| {
+                    // Only use if it points at src/, not dist/
+                    if s.contains("src/") { Some(s.trim_start_matches("./").to_string()) }
+                    else { None }
+                });
+
+            // Convention fallback: packages/<pkg>/src/index.ts
+            let src_index = format!("{rel_dir}/src/index.ts");
+            let src_exists = root.join(&src_index).exists();
+
+            let (target, src_dir) = if let Some(sp) = source_path {
+                let dir = sp.rsplit_once('/').map(|(d, _)| d).unwrap_or("src").to_string();
+                (format!("{rel_dir}/{sp}"), format!("{rel_dir}/{dir}"))
+            } else if src_exists {
+                (src_index, format!("{rel_dir}/src"))
+            } else {
+                continue;
+            };
+
+            // Exact: "@excalidraw/common" → "packages/common/src/index.ts"
+            if !mappings.iter().any(|(p, _)| p == &pkg_name) {
+                mappings.push((pkg_name.clone(), vec![target]));
+            }
+            // Wildcard: "@excalidraw/common/*" → "packages/common/src/*"
+            let wildcard = format!("{pkg_name}/*");
+            if !mappings.iter().any(|(p, _)| p == &wildcard) {
+                mappings.push((wildcard, vec![format!("{src_dir}/*")]));
+            }
+        }
+    }
+
     TsConfigPaths { base_url, mappings }
 }
 
@@ -138,7 +202,16 @@ impl ModuleIndex {
                         } else {
                             format!("{}/{target}", self.tsconfig.base_url)
                         };
-                        bases.push(joined);
+                        // Strip file extension so candidates_for_base re-adds it
+                        // correctly — prevents "index.ts.ts" double-extension.
+                        let bare = joined
+                            .strip_suffix(".ts")
+                            .or_else(|| joined.strip_suffix(".tsx"))
+                            .or_else(|| joined.strip_suffix(".js"))
+                            .or_else(|| joined.strip_suffix(".jsx"))
+                            .unwrap_or(&joined)
+                            .to_string();
+                        bases.push(bare);
                     }
                 }
             }

@@ -99,6 +99,37 @@ fn walk_node(
             }
         }
 
+        // Static class property that is an arrow function:
+        // `private static foo = () => { … }`  →  emit as method node
+        "public_field_definition" => {
+            let name_node = node.child_by_field_name("name");
+            let value_node = node.child_by_field_name("value");
+            if let (Some(nn), Some(vn)) = (name_node, value_node) {
+                if matches!(vn.kind(), "arrow_function" | "function_expression") {
+                    let method_name = node_text(nn, source);
+                    let parent_scope = scope_stack.last().cloned().unwrap_or_default();
+                    if !parent_scope.starts_with("file::") {
+                        // We are inside a class body
+                        let method_id    = format!("{parent_scope}.{method_name}");
+                        let parent_qname = qname_stack.last().cloned().unwrap_or_default();
+                        let method_qname = format!("{parent_qname}.{method_name}");
+                        parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, node, source));
+
+                        scope_stack.push(method_id);
+                        qname_stack.push(method_name);
+                        class_stack.push(None);
+                        bindings_stack.push(HashMap::new());
+                        walk_children(parsed, vn, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                        bindings_stack.pop();
+                        class_stack.pop();
+                        qname_stack.pop();
+                        scope_stack.pop();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         "interface_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source);
@@ -205,6 +236,96 @@ fn walk_node(
                         qname_stack.pop();
                         scope_stack.pop();
                         continue;
+                    }
+
+                    // Object-literal with methods: `export const Debug = { setupInterval() {…}, … }`
+                    // Each method/arrow pair becomes Debug.setupInterval (kind=func).
+                    if value_node.kind() == "object" && name_node.kind() == "identifier" {
+                        let obj_name = node_text(name_node, source);
+                        let obj_id   = format!("{file_path}::{obj_name}");
+                        let obj_qname = format!("{}.{obj_name}", qname_stack.join("."));
+                        // Emit the object itself as a class-like node so it appears in search
+                        parsed.push_node(node_row(&obj_id, kinds::NODE_CLASS, &obj_name, &obj_qname, node, source));
+
+                        scope_stack.push(obj_id.clone());
+                        qname_stack.push(obj_name.clone());
+                        class_stack.push(Some(obj_name.clone()));
+                        bindings_stack.push(HashMap::new());
+
+                        // Walk object children to find method definitions and shorthand properties
+                        let mut cursor = value_node.walk();
+                        for obj_child in value_node.children(&mut cursor) {
+                            match obj_child.kind() {
+                                "method_definition" => {
+                                    if let Some(key_node) = obj_child.child_by_field_name("name") {
+                                        let method_name = node_text(key_node, source);
+                                        let method_qname = format!("{obj_qname}.{method_name}");
+                                        let method_id = format!("{obj_id}.{method_name}");
+                                        parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, obj_child, source));
+
+                                        scope_stack.push(method_id);
+                                        qname_stack.push(method_name);
+                                        class_stack.push(None);
+                                        bindings_stack.push(HashMap::new());
+                                        walk_children(parsed, obj_child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                                        bindings_stack.pop();
+                                        class_stack.pop();
+                                        qname_stack.pop();
+                                        scope_stack.pop();
+                                    }
+                                }
+                                "pair" => {
+                                    // `key: () => {}` or `key: function() {}`
+                                    let key_node   = obj_child.child_by_field_name("key");
+                                    let val_node   = obj_child.child_by_field_name("value");
+                                    if let (Some(kn), Some(vn)) = (key_node, val_node) {
+                                        if matches!(vn.kind(), "arrow_function" | "function_expression") {
+                                            let method_name = node_text(kn, source);
+                                            let method_qname = format!("{obj_qname}.{method_name}");
+                                            let method_id = format!("{obj_id}.{method_name}");
+                                            parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, obj_child, source));
+
+                                            scope_stack.push(method_id);
+                                            qname_stack.push(method_name);
+                                            class_stack.push(None);
+                                            bindings_stack.push(HashMap::new());
+                                            walk_children(parsed, vn, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                                            bindings_stack.pop();
+                                            class_stack.pop();
+                                            qname_stack.pop();
+                                            scope_stack.pop();
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    walk_node(parsed, obj_child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                                }
+                            }
+                        }
+
+                        bindings_stack.pop();
+                        class_stack.pop();
+                        qname_stack.pop();
+                        scope_stack.pop();
+                        continue;
+                    }
+                }
+
+                // Exported const/let that is NOT a function or object:
+                // `export const PRECISION = 1e-10` → emit as field: node
+                // so IMPORTS edges to `file::foo.ts::field:PRECISION` resolve.
+                if name_node.map(|n| n.kind() == "identifier").unwrap_or(false) {
+                    if let Some(nn) = name_node {
+                        // Only emit if at module scope (not inside a function)
+                        let at_module_scope = scope_stack.last()
+                            .map(|s| s.starts_with("file::"))
+                            .unwrap_or(false);
+                        if at_module_scope {
+                            let name = node_text(nn, source);
+                            let qname = format!("{}.{}", qname_stack.join("."), name);
+                            let id = format!("{file_path}::{name}");
+                            parsed.push_node(node_row(&id, kinds::NODE_FIELD, &name, &qname, child, source));
+                        }
                     }
                 }
 
