@@ -212,7 +212,7 @@ fn index_file_inner(
         // Use lossy UTF-8 to avoid dropping files with legacy encodings
         let source = String::from_utf8_lossy(&bytes);
         let source_bytes = source.as_bytes();
-        let mut parsed = parser.parse_file(rel_path, source_bytes)?;
+        let parsed = parser.parse_file(rel_path, source_bytes)?;
         if parsed.has_parse_error {
             graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
             graphdb::rows::mark_parse_error(conn, rel_path)?;
