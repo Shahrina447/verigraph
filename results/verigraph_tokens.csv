@@ -1,0 +1,17 @@
+Metric,Category,Value,Unit,Notes
+Token Reduction,requests (Python),87.2,%,~15600 raw → ~1100 sliced tokens; hard-capped ≤ 1200
+Token Reduction,django (Python + SCIP),99.0,%,~394700 raw → ~1200 sliced tokens; hard-capped ≤ 1200
+Token Reduction,redis (C),99.0,%,~263300 raw → ~1198 sliced tokens; hard-capped ≤ 1200
+Latency p50,search_symbol,2.5,ms,
+Latency p95,search_symbol,3.4,ms,
+Latency p99,search_symbol,3.6,ms,
+Latency p50,slice_context,4.6,ms,
+Latency p95,slice_context,10.0,ms,
+Latency p99,slice_context,16.5,ms,
+Latency p50,verify_file,3.3,ms,
+Latency p95,verify_file,9.5,ms,
+Latency p99,verify_file,9.6,ms,
+Retrieval,Top-1 Accuracy,100.0,%,20 exact-symbol queries on requests.db
+Retrieval,MRR,1.000,,Mean Reciprocal Rank across 20 queries
+Fault Injection,Detection Rate,100.0,%,12/12 functions detected (8/8 DELETE + 4/4 RENAME_SIG)
+Fault Injection,False Alarm Rate,0.0,%,0/10 clean files triggered false alarms
