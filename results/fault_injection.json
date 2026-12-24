@@ -1,0 +1,150 @@
+{
+  "total_injected": 12,
+  "detected": 12,
+  "detection_rate_pct": 100.0,
+  "false_alarm_rate_pct": 0.0,
+  "by_mutation": {
+    "DELETE": {
+      "detected": 8,
+      "total": 8
+    },
+    "RENAME_SIG": {
+      "detected": 4,
+      "total": 4
+    }
+  },
+  "detail": [
+    {
+      "function": "src.requests.api.get",
+      "file": "src/requests/api.py",
+      "mutation": "DELETE",
+      "callers": 69,
+      "detected": true,
+      "broken_callers": 69,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    },
+    {
+      "function": "src.requests.sessions.session",
+      "file": "src/requests/sessions.py",
+      "mutation": "DELETE",
+      "callers": 16,
+      "detected": true,
+      "broken_callers": 16,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    },
+    {
+      "function": "src.requests.utils.super_len",
+      "file": "src/requests/utils.py",
+      "mutation": "RENAME_SIG",
+      "callers": 14,
+      "detected": true,
+      "broken_callers": 0,
+      "sig_changes": 1,
+      "removed_symbols": 0,
+      "passed": false
+    },
+    {
+      "function": "src.requests.utils.should_bypass_proxies",
+      "file": "src/requests/utils.py",
+      "mutation": "DELETE",
+      "callers": 9,
+      "detected": true,
+      "broken_callers": 9,
+      "sig_changes": 0,
+      "removed_symbols": 2,
+      "passed": false
+    },
+    {
+      "function": "src.requests.api.request",
+      "file": "src/requests/api.py",
+      "mutation": "DELETE",
+      "callers": 9,
+      "detected": true,
+      "broken_callers": 9,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    },
+    {
+      "function": "src.requests._types.is_prepared",
+      "file": "src/requests/_types.py",
+      "mutation": "RENAME_SIG",
+      "callers": 9,
+      "detected": true,
+      "broken_callers": 0,
+      "sig_changes": 1,
+      "removed_symbols": 0,
+      "passed": false
+    },
+    {
+      "function": "Session.request",
+      "file": "src/requests/sessions.py",
+      "mutation": "DELETE",
+      "callers": 7,
+      "detected": true,
+      "broken_callers": 7,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    },
+    {
+      "function": "src.requests._internal_utils.to_native_string",
+      "file": "src/requests/_internal_utils.py",
+      "mutation": "RENAME_SIG",
+      "callers": 7,
+      "detected": true,
+      "broken_callers": 0,
+      "sig_changes": 1,
+      "removed_symbols": 0,
+      "passed": false
+    },
+    {
+      "function": "src.requests.utils.get_environ_proxies",
+      "file": "src/requests/utils.py",
+      "mutation": "DELETE",
+      "callers": 6,
+      "detected": true,
+      "broken_callers": 6,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    },
+    {
+      "function": "src.requests.cookies.morsel_to_cookie",
+      "file": "src/requests/cookies.py",
+      "mutation": "RENAME_SIG",
+      "callers": 6,
+      "detected": true,
+      "broken_callers": 0,
+      "sig_changes": 1,
+      "removed_symbols": 0,
+      "passed": false
+    },
+    {
+      "function": "src.requests.auth._basic_auth_str",
+      "file": "src/requests/auth.py",
+      "mutation": "DELETE",
+      "callers": 6,
+      "detected": true,
+      "broken_callers": 6,
+      "sig_changes": 0,
+      "removed_symbols": 6,
+      "passed": false
+    },
+    {
+      "function": "src.requests.utils.get_auth_from_url",
+      "file": "src/requests/utils.py",
+      "mutation": "DELETE",
+      "callers": 5,
+      "detected": true,
+      "broken_callers": 5,
+      "sig_changes": 0,
+      "removed_symbols": 1,
+      "passed": false
+    }
+  ]
+}

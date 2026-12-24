@@ -1,0 +1,15 @@
+{
+  "repo": "django (B2 proxy)",
+  "files": 3056,
+  "elapsed_s": 6.4,
+  "peak_rss_mb": 247.4,
+  "db_size_mb": 111.0,
+  "nodes": 45569,
+  "edges": 65623,
+  "files_per_sec": 479.8,
+  "ha_projection": {
+    "files": 29195,
+    "projected_time_s": 60.9,
+    "projected_db_mb": 1060.4
+  }
+}
