@@ -87,6 +87,30 @@ fn walk_node(
 
         // decorated_definition wraps sync/async defs; async_function_definition
         // is matched explicitly below so async functions get real nodes.
+        "decorator" => {
+            // @app.route(...), @dataclass, @property — emit a CALL_REFERENCE
+            // so the target decorator shows up as a caller of the decorated symbol.
+            let decorator_text = node_text(node, source)
+                .trim_start_matches('@')
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !decorator_text.is_empty() {
+                if let Some(src_id) = scope_stack.last() {
+                    parsed.push_ref(RefRow {
+                        src_id: src_id.clone(),
+                        raw_symbol: decorator_text,
+                        kind: kinds::REF_CALLS,
+                        line: node.start_position().row as i64 + 1,
+                        enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
+                    });
+                }
+            }
+            return Ok(());
+        }
+
         "decorated_definition" | "function_definition" | "async_function_definition" => {
             if kind == "decorated_definition" {
                 walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;

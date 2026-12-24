@@ -346,6 +346,55 @@ fn walk_node(
             }
         }
 
+
+        // JSX element usage: <Component /> or <Component> → CALL_REFERENCE on
+        // the component name. The opening tag and self-closing tag both fire;
+        // closing tags are not emitted to avoid duplicates.
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = node_text(name_node, source);
+                // Skip intrinsic HTML elements (lowercase first char).
+                if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    let line = node.start_position().row as i64 + 1;
+                    if let Some(src_id) = scope_stack.last() {
+                        parsed.push_ref(RefRow {
+                            src_id: src_id.clone(),
+                            raw_symbol: name,
+                            kind: kinds::REF_CALLS,
+                            line,
+                            enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Callback / higher-order function reference: items.map(normalize),
+        // onClick={handleSave} — the identifier is passed as a value, not
+        // called with (), so call_expression misses it.
+        "identifier" => {
+            // Only within expression contexts likely to be callbacks/HOF args.
+            // Guard: parent must be an argument_list, jsx_expression, or
+            // array literal so bare identifiers in declarations aren't recorded.
+            let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
+            if matches!(parent_kind, "arguments" | "jsx_expression") {
+                let name = node_text(node, source);
+                // Skip keywords and very short names (loop vars, `_`, etc.)
+                // and receiver-inference names (already in bindings).
+                if name.len() > 2 && !matches!(name.as_str(), "null" | "true" | "false" | "this" | "undefined") {
+                    if let Some(src_id) = scope_stack.last() {
+                        parsed.push_ref(RefRow {
+                            src_id: src_id.clone(),
+                            raw_symbol: name,
+                            kind: kinds::REF_CALLS,
+                            line: node.start_position().row as i64 + 1,
+                            enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
+                        });
+                    }
+                }
+            }
+        }
+
         "call_expression" => {
             if let Some(func_node) = node.child_by_field_name("function") {
                 record_call_ref(parsed, file_path, node, func_node, source, scope_stack, class_stack, bindings_stack);

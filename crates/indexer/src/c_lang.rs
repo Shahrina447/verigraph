@@ -117,6 +117,37 @@ fn walk_node(
         // function field text covers direct identifier calls and
         // function-pointer/member calls (obj->cb) alike; the resolver's
         // bare-name path handles both against file-local then imported defs.
+
+        // Struct-field initialiser with function pointer: `.cb = handler` or
+        // `.cb = (void *)handler` — emit a CALL_REFERENCE so the handler shows
+        // up as referenced even though it isn't directly invoked here.
+        "initializer_list" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "initializer_pair" {
+                    if let Some(val) = child.child_by_field_name("value") {
+                        let sym = node_text(val, source);
+                        let bare = sym
+                            .trim_start_matches("(void *)")
+                            .trim_start_matches("(void*)")
+                            .trim();
+                        if !bare.is_empty() && bare.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                            if let Some(src_id) = scope_stack.last() {
+                                parsed.push_ref(RefRow {
+                                    src_id: src_id.clone(),
+                                    raw_symbol: bare.to_string(),
+                                    kind: kinds::REF_CALLS,
+                                    line: child.start_position().row as i64 + 1,
+                                    enclosing_class: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            return walk_children(parsed, node, source, file_path, scope_stack);
+        }
+
         "call_expression" => {
             if let Some(func_node) = node.child_by_field_name("function") {
                 let raw_symbol = node_text(func_node, source);

@@ -24,6 +24,9 @@ pub struct ResolveStats {
     pub resolved_imports: usize,
     pub resolved_inherits: usize,
     pub dropped_external_or_ambiguous: usize,
+    /// External stdlib/package references skipped before any lookup, so they
+    /// neither pollute the dropped count nor pay candidate-generation cost.
+    pub external_skipped: usize,
 }
 
 pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
@@ -42,6 +45,7 @@ pub fn resolve_edges_with_repo(
         resolved_imports: 0,
         resolved_inherits: 0,
         dropped_external_or_ambiguous: 0,
+        external_skipped: 0,
     };
 
     // Pass 1a — imports → file-level `imports` edges + symbol-level
@@ -58,6 +62,13 @@ pub fn resolve_edges_with_repo(
     };
 
     for (import_id, file_path, module_path, symbol_name) in imports {
+        // C includes are path-like (contain '/' or end in .h/.c) and never
+        // match external package roots, so skip the external check for them.
+        let is_c_import = lang::is_c_path(&file_path);
+        if !is_c_import && lang::external::is_external_module(&module_path) {
+            stats.external_skipped += 1;
+            continue;
+        }
         let file_target =
             resolve_module_symbol(conn, &index, &file_path, &module_path, None, 0)?;
         let sym_target = match symbol_name.as_deref() {
@@ -124,6 +135,14 @@ pub fn resolve_edges_with_repo(
     };
 
     for (src_id, raw_symbol, file_path) in inherits {
+        let inherits_head = raw_symbol
+            .split(|c: char| matches!(c, '.' | ':' | '/'))
+            .next()
+            .unwrap_or("");
+        if lang::external::is_external_module(inherits_head) {
+            stats.external_skipped += 1;
+            continue;
+        }
         let target = match raw_symbol.split_once('.') {
             Some((head, attr)) => {
                 find_imported_target(conn, &index, &file_path, head, Some(attr))?
@@ -167,6 +186,17 @@ pub fn resolve_edges_with_repo(
     };
 
     for (src_id, raw_symbol, file_path, line, enclosing_class) in calls {
+        let normalized_symbol = raw_symbol.replace("->", ".");
+        let call_head: String = normalized_symbol
+            .split(|c: char| matches!(c, '.' | ':' | '/' | ' '))
+            .next()
+            .unwrap_or("")
+            .trim_end_matches("()")
+            .to_string();
+        if lang::external::is_external_module(&call_head) {
+            stats.external_skipped += 1;
+            continue;
+        }
         let target = resolve_call(
             conn,
             &index,
@@ -420,6 +450,14 @@ fn resolve_module_symbol(
         return Ok(None);
     }
 
+    // Scoped tie-breaking for plain symbol lookups: instead of returning the
+    // first candidate file that defines `sym`, gather every match and prefer
+    // (1) the importing file itself, (2) the candidate sharing the longest
+    // directory prefix with it (same package), then (3) declaration order.
+    // Dotted class/method symbols and barrel re-exports keep their strong
+    // early-return paths below.
+    let mut sym_matches: Vec<(String, String)> = Vec::new();
+
     for base in index.candidate_bases(current_file, module_path) {
         for cand in index.candidates_for_base(current_file, &base) {
             if !index.contains(&cand) {
@@ -429,13 +467,14 @@ fn resolve_module_symbol(
                 Some(sym) => {
                     // Direct lookup: file::ClassName.method
                     if let Some(id) = find_node(conn, &format!("{cand}::{sym}"))? {
-                        return Ok(Some(id));
+                        sym_matches.push((id, cand.clone()));
+                        continue;
                     }
                     // Dotted symbol (e.g. "BinaryHeap.push"): resolve the class
                     // node first to find which file defines it, then look up the
                     // method in that file. This handles cross-package calls where
                     // the barrel exports the class but not its methods.
-                    if let Some((class_part, method_part)) = sym.split_once('.') {
+                    if let Some((class_part, _method_part)) = sym.split_once('.') {
                         // Try resolving the class in this candidate file
                         let class_node = find_node(conn, &format!("{cand}::{class_part}"))
                             .ok()
@@ -516,7 +555,36 @@ fn resolve_module_symbol(
             }
         }
     }
+
+    if !sym_matches.is_empty() {
+        let best = sym_matches
+            .iter()
+            .enumerate()
+            .min_by_key(|(order, (_id, cand_file))| {
+                let same_file = *cand_file == current_file;
+                let shared_prefix = common_dir_prefix_len(current_file, cand_file);
+                (!same_file, std::cmp::Reverse(shared_prefix), *order)
+            })
+            .map(|(_, (id, _))| id.clone())
+            .expect("sym_matches is non-empty");
+        return Ok(Some(best));
+    }
     Ok(None)
+}
+
+/// Length of the longest shared directory prefix between two repo paths.
+fn common_dir_prefix_len(a: &str, b: &str) -> usize {
+    let a_dirs: Vec<&str> = a.split('/').collect();
+    let b_dirs: Vec<&str> = b.split('/').collect();
+    let mut shared = 0usize;
+    for (x, y) in a_dirs.iter().zip(b_dirs.iter()) {
+        if x == y {
+            shared += 1;
+        } else {
+            break;
+        }
+    }
+    shared
 }
 
 #[cfg(test)]
