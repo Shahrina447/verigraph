@@ -1,388 +1,181 @@
 # Verigraph
 
-**Local-first Rust code graph engine and MCP server.**  
-Indexes your repository into a persistent SQLite knowledge graph, resolves call/import/inheritance edges with scope-strict AST analysis, and delivers token-budgeted context slices to any MCP-compatible LLM agent — no cloud, no API keys, no indexing server required.
+Verigraph is a local Rust code graph indexer and MCP server. It parses source files into a SQLite graph, resolves selected import, inheritance, and call relationships, and provides tools for symbol search, context slicing, tracing, and post-edit checks. Indexing and serving run locally; the MCP transport uses stdio.
 
-[Quick start](#quick-start) · [Performance](#performance) · [MCP tools](#mcp-tools) · [Architecture](#architecture) · [Testing](#testing)
+## Current scope
 
----
+- **Indexed source:** Python (`.py`); TypeScript (`.ts`, `.tsx`); JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`); Rust (`.rs`); and C (`.c`, `.h`). Parsing is tree-sitter based.
+- **Manifest data:** `Cargo.toml`, `pyproject.toml`, `package.json`, `Dockerfile`, and files named `requirements*.txt` are indexed as configuration assets.
+- **Storage:** SQLite, including FTS5 for symbol search. A database belongs to an indexed repository and is normally stored under that repository's `.verigraph/` directory.
+- **Serving:** an MCP server over stdio. There is no HTTP graph API in this repository.
+- **Web UI:** `ui/` contains a Next.js starter page and unconnected graph-viewer components. It is not currently a usable Verigraph UI. The components import `@xyflow/react`, which is absent from `ui/package.json` and its lockfile.
+- **Verification:** the verifier currently parses Python files only. It compares the edited file with the stored graph snapshot to report syntax issues, removed symbols, broken callers, and signature changes. It does not itself run tests or update the index.
 
-## Why Verigraph
+The implementation is static analysis, not a compiler or language server. Dynamic dispatch, reflection, generated code, macro expansion, and unresolved or ambiguous references can result in missing or approximate graph edges. SCIP can add resolved facts when an external `.scip` index is supplied.
 
-LLM agents that edit code need structural context, not entire files. When an agent asks "what calls `HTTPAdapter.send`?" or "what does `Session.request` depend on?", handing it gigabytes of source is wasteful and often impossible. Verigraph answers those questions in milliseconds by walking a pre-built call graph and packing the answer into a fixed token budget — a 93–99% reduction over naive full-file context, measured on real production repos.
+## Build
 
-It runs entirely on your machine. The binary is the server.
+Requirements: a Rust toolchain that supports edition 2024. The workspace builds the CLI binary named `verigraph`.
 
----
+```sh
+cargo build --release --bin verigraph
+```
+
+Optional features:
+
+| Feature | Effect |
+|---|---|
+| `fastembed` | Adds the in-process fastembed backend and the `embeddings` command. The model is downloaded/cached when first used. |
+| `embeddings` | Adds the Ollama HTTP embedding backend and the `embeddings` command. Requires a reachable local Ollama endpoint for embedding operations. |
+| `exact-tokens` | Uses `cl100k_base` tokenization in the slicer. Without it, token counts use a character-length heuristic (`ceil(bytes / 4)`). |
+
+For example, build with local embeddings enabled:
+
+```sh
+cargo build --release --bin verigraph --features fastembed
+```
 
 ## Quick start
 
-```bash
-# Build
-cargo build --release --bin verigraph
+Index a repository and print an MCP client configuration:
 
-# Index a repository and write MCP client config
-./target/release/verigraph init ../my-repo --write cursor   # Cursor
-./target/release/verigraph init ../my-repo --write vscode   # VS Code
+```sh
+./target/release/verigraph init /path/to/repository
+```
 
-# Start the MCP server manually (watches for file changes)
+By default this creates `.verigraph/<repository-name>.db` in the target repository. To write a client config file directly:
+
+```sh
+./target/release/verigraph init /path/to/repository --write cursor
+./target/release/verigraph init /path/to/repository --write vscode
+```
+
+The `init` command writes `.cursor/mcp.json` or `.vscode/mcp.json` respectively. It indexes and resolves the repository before printing or writing configuration. It does not accept a SCIP index argument.
+
+To index and serve manually:
+
+```sh
+./target/release/verigraph index /path/to/repository \
+  --db /path/to/repository/.verigraph/repository.db
+
 ./target/release/verigraph serve \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --repo ../my-repo \
-    --watch
+  --db /path/to/repository/.verigraph/repository.db \
+  --repo /path/to/repository \
+  --watch
 ```
 
-The `init` command indexes the repo, writes a `.verigraph/<name>.db` database, and prints (or writes) the JSON snippet your MCP client needs. Add it to Cursor/VS Code/Claude/Kiro and the agent gets the graph tools immediately.
+`serve` expects an existing database. It performs schema migration before starting but does not run a repository index on startup. MCP clients start this process and communicate with it through stdio.
 
----
+## CLI commands
 
-## Performance
-
-Measured on **Intel Core i7-9850H (12 threads, 2.60 GHz), Latitude 5401, Ubuntu Linux**. All numbers come from the [test script](#testing) below and are verified against fixed edge-count baselines on every run.
-
-### Full index timing
-
-| Repository | Language(s) | Files indexed | Parse | Flush | Resolve | **Wall clock** |
-|---|---|---|---|---|---|---|
-| **psf/requests** | Python | 40 | 0.06 s | 0.01 s | 0.05 s | **0.13 s** |
-| **django/django** | Python + JS | 3,056 | 0.73 s | 0.59 s | 3.80 s | **5.33 s** |
-| **n8n-io/n8n** | TypeScript + JS | 29,402 | 5.49 s | 5.01 s | 32.65 s | **44.8 s** |
-| **awesome-rust** | Rust | 5 | 0.02 s | 0.00 s | 0.01 s | **0.03 s** |
-| **verigraph (self)** | Rust + Python | 39 | 0.14 s | 0.01 s | 0.03 s | **0.19 s** |
-
-Phase breakdown is printed to stderr on every run:
-
-```
-[verigraph-index] parse 0.73s | flush 0.59s | total 1.32s (3056 changed files)
-[verigraph-index] resolved edges in 3.80s
-```
-
-Parsing runs on all CPU cores in parallel via rayon. The flush path drops FTS5 and secondary indexes before inserting, writes all files in one transaction, then rebuilds — eliminating per-file trigger churn. Incremental reruns skip edge resolution entirely when no files changed.
-
-### Incremental rerun (zero changed files)
-
-| Repository | Wall clock |
+| Command | Purpose |
 |---|---|
-| requests | **0.005 s** |
-| django | **0.072 s** |
-| n8n | **0.298 s** |
+| `init [REPO] [--db PATH] [--write cursor\|vscode]` | Index a repository, resolve edges, and print or write client configuration. `REPO` defaults to `.`. |
+| `index REPO [--db PATH] [--scip FILE]` | Incrementally index files, resolve static edges when files changed, and optionally apply SCIP resolution. |
+| `serve --db PATH --repo PATH [--scip FILE] [--watch]` | Run the MCP stdio server; optionally apply SCIP facts on startup and watch for file changes. |
+| `slice NODE_ID --repo PATH [--db PATH] [--budget N] [--hops N] [--json] [--include-configs]` | Print a token-budgeted graph context slice as Markdown or JSON. |
+| `verify FILE --repo PATH [--db PATH]` | Run the Python-only post-edit verification against the indexed state. |
+| `stats [--db PATH]` | Print file, node, edge, import, unresolved-reference, asset, and kind counts. |
+| `export-bench [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
+| `embeddings [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings. This command is only available in builds with `fastembed` or `embeddings`. |
 
-The hash-check path (XXH3-64) detects no changes, prints `No changed files; skipped edge resolution`, and exits.
-
-### Graph size on real repos
-
-| Repository | Nodes | Semantic edges | Calls | Imports | Inherits | Asset refs |
-|---|---|---|---|---|---|---|
-| requests | 815 | 1,042 | 699 | 105 | 40 | 11 |
-| django | 45,360 | 65,179 | 38,655 | 8,770 | 5,411 | 19 |
-| n8n | 150,162 | 251,453 | 114,088 | 58,245 | 1,313 | 5,246 |
-| awesome-rust | 47 | 17 | 17 | — | — | 18 |
-| verigraph (self) | 288 | 190 | 161 | 20 | — | 63 |
-
-All edge counts are verified on every test run. FTS5 invariant (exactly one search row per symbol node, zero duplicates) passes on every repo.
-
-### Token savings — context slice vs naive full-file context
-
-The slicer walks the call graph outward from a target symbol and packs the result into a fixed token budget using three zoom levels: full source body (L2) for the target, signature + docstring (L1) for 1-hop neighbors, signature only (L0) beyond that.
-
-| Repository | Naive neighbor context (avg) | Slice budget | **Reduction** |
-|---|---|---|---|
-| requests | ~17,565 tokens | 1,200 | **93.2%** |
-| django | ~376,457 tokens | 1,200 | **99.7%** |
-
-The django `SimpleTestCase.assertRaisesMessage` node had **1,124,724 tokens** of naive neighbor context. The slice packed it to **1,199 tokens** — a 99.9% reduction.
-
----
-
-## Live output — verified on requests
-
-**Semantic slice (800-token budget)**
-
-```
-# Verigraph Context Slice: `src/requests/api.py::request`
-- **Token budget:** 800 / 800 used (158 neighbors omitted)
-
-## [L2:source] target `src.requests.api.request` (src/requests/api.py:24-71)
-```python
-def request(method: str, url: _t.UriType, **kwargs) -> Response:
-    """Constructs and sends a Request. ..."""
-    with sessions.Session() as session:
-        return session.request(method=method, url=url, **kwargs)
-```
-
-## [L0:sig] caller `src.requests.api.get`         (src/requests/api.py:74-87)
-## [L0:sig] callee `src.requests.sessions.Session` (src/requests/sessions.py:395-905)
-## [L0:sig] caller `src.requests.api.post`        (src/requests/api.py:117-134)
-## [L1:contract] caller `TestRequests.test_unicode_method_name` (tests/test_requests.py:1148-1156)
-```
-
-**With `--include-configs`** — dependency facts appended within a reserved 200-token sub-budget (714 / 800 total, budget never exceeded):
-
-```
-## [L0:sig] config `certifi`            → >=2023.5.7   (pyproject.toml)
-## [L0:sig] config `charset_normalizer` → >=2,<4       (pyproject.toml)
-## [L0:sig] config `httpbin`            → ~=0.10.0     (requirements-dev.txt)
-## [L0:sig] config `pytest`             → >=2.8.0,<10  (requirements-dev.txt)
-```
-
-**Post-edit verification on `src/requests/adapters.py`:**
-
-```json
-{
-  "file_path": "src/requests/adapters.py",
-  "passed": true,
-  "syntax_errors": [],
-  "removed_symbols": [],
-  "broken_callers": [],
-  "signature_changes": []
-}
-```
-
----
-
-## Features
-
-**Multi-language indexing**  
-Python, TypeScript, TSX, JavaScript, JSX, and Rust — each parsed with its own dedicated tree-sitter grammar. `async def` functions, class inheritance, receiver-type inference (`adapter = HTTPAdapter(); adapter.send()` → resolves to `HTTPAdapter.send`), and JSDoc/docstrings all feed into the graph and BM25 search index.
-
-**Scope-strict three-pass edge resolution**  
-Imports are resolved first (file-level `imports` + symbol-level `symbol_import` edges), then `inherits`, then `calls`. Relative imports (`from ..shared import helper`), `self.method()`, `super().__init__()`, multi-level MRO traversal, tsconfig `paths`/`baseUrl` aliases, and barrel re-exports (`export * from`) all resolve without global name guessing. An optional SCIP fallback tier (confidence 1.0) fills dynamic call sites that static AST analysis cannot reach.
-
-**Token-budgeted context slices**  
-`verigraph_slice_context` returns a ranked, deduplicated subgraph. Multi-target bundles share one budget so an agent asking about several related symbols never double-counts context. Config context (dependency versions, Dockerfile images, script entrypoints) appends in a reserved sub-budget that never crowds semantic code.
-
-**Manifest parsing**  
-`Cargo.toml`, `pyproject.toml`, `requirements*.txt`, `package.json`, and `Dockerfile` are parsed with typed deserializers (TOML via the `toml` crate, JSON via serde_json, pip line format). Dependencies, entrypoints, base images, and exposed ports land in an isolated `asset_refs` table — they never pollute the semantic edge graph. 5,246 asset refs extracted from n8n's 146 config files.
-
-**Hybrid BM25 + vector search**  
-FTS5 BM25 symbol search with RRF-fused embedding reranking. Local quantized embeddings use the fastembed backend (BGE-Small-EN-v1.5-Q, 384-dim, in-process ONNX inference) — no Ollama server, no Docker, no API key. Measured hit@5: 4/5 on semantic natural-language queries vs 0/5 for BM25 alone.
-
-**Parallel indexing + fast incremental**  
-rayon parses file chunks on all cores and emits plain `ParsedFile` row buffers (no SQL in parsers). The flush path batches all DELETEs, drops FTS5 and indexes, inserts everything in one transaction, and rebuilds. Incremental reruns skip edge resolution entirely when no files changed: n8n's 29,414-file incremental check finishes in **0.3 s**.
-
-**Modular crate architecture**  
-Language knowledge, graph schema, SQL constants, edge-kind constants, and tuning values each live in exactly one place. Adding a new language means adding one `LangSpec` entry to the registry — extension routing, resolver candidates, markdown fences, watcher patterns, and dead-code filters all update automatically.
-
-**8 MCP tools over stdio**  
-Works with any MCP-compatible client (Claude, Cursor, VS Code Copilot, Kiro, etc.).
-
----
+Database defaults are command-specific; pass `--db` consistently to avoid reading or writing a different database by accident. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
 
 ## MCP tools
 
-| Tool | What it does |
+The server registers these eight tools:
+
+| Tool | Behavior |
 |---|---|
-| `verigraph_search_symbol` | FTS5 BM25 symbol search; pass `hybrid: true` for embedding rerank |
-| `verigraph_slice_context` | Token-budgeted L0/L1/L2 subgraph slice around one or more symbols |
-| `verigraph_trace_callers` | BFS blast-radius — everything that calls this symbol up to N hops |
-| `verigraph_trace_callees` | BFS dependency chain — everything this symbol calls up to N hops |
-| `verigraph_verify_file` | Syntax errors + broken-caller + signature-change detection after an edit |
-| `verigraph_reindex_file` | Re-index one file after a save without a full repo scan |
-| `verigraph_find_dead_code` | Symbols with zero inbound edges — no callers, not inherited, not imported |
-| `verigraph_find_hotspots` | High fan-in symbols ranked by total degree — the fragile core to edit carefully |
+| `verigraph_search_symbol` | Searches names and qualified names with FTS5, with a `LIKE` fallback. Optional vector reranking is available in an embeddings-enabled build when compatible vectors exist in the database. |
+| `verigraph_slice_context` | Returns a one- or multi-target subgraph context bundle, packed into a shared token budget. Optional config assets use a reserved part of the budget. |
+| `verigraph_verify_file` | Checks an edited Python file against the indexed graph snapshot. |
+| `verigraph_trace_callers` | Traverses inbound call edges up to the requested depth. |
+| `verigraph_trace_callees` | Traverses outbound call edges up to the requested depth. |
+| `verigraph_reindex_file` | Re-indexes one supported source or manifest file and resolves graph edges if it changed. |
+| `verigraph_find_dead_code` | Lists possible unreferenced functions/classes after excluding common entry points and, by default, test paths. Treat results as candidates, not proof of dead code. |
+| `verigraph_find_hotspots` | Ranks functions/classes by call/inheritance fan-in and total degree. |
 
-Agents typically follow a three-step pattern: `search_symbol` to discover exact node IDs, `slice_context` to pack the relevant subgraph, and `verify_file` after editing.
+A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for Python edits or `reindex_file` to refresh the stored graph. Verification uses the pre-edit graph for comparison, so reindexing before verification removes the old baseline.
 
----
+## Indexing and resolution
 
-## Edge types
+### Source parsing
 
-| Kind | Meaning | is_semantic | Confidence |
-|---|---|---|---|
-| `calls` | Direct function/method invocation | 1 | 0.9 (AST) / 1.0 (SCIP) |
-| `imports` | File-level import of another file | 1 | 0.9 |
-| `symbol_import` | Import of a specific named symbol | 1 | 0.9 / 1.0 |
-| `inherits` | Class extends or implements another | 1 | 0.9 / 1.0 |
+The `lang` crate owns extension routing and shared node, edge, and tuning constants. Language parsers emit `ParsedFile` row buffers; they do not write SQL. The indexer walks files using the `ignore` crate, hashes file contents with XXH3-64, and skips unchanged content. Multi-file parse work is parallelized with Rayon; the database flush is performed by a single writer in a transaction.
 
-All semantic edges carry `is_semantic = 1` and are included in BFS slicing and B1 accuracy scoring. Self-referential semantic edges — recursive calls, self-inherits, and module self symbol-imports — are dropped at the single insert layer, so dead-code inbound degree can never be satisfied by a self-loop. The `is_semantic` column is computed from edge kind at insert time — adding a new non-semantic kind requires no schema migration.
+The parsers extract file and symbol nodes, signatures/contracts, imports, unresolved references, and source byte spans. Those spans allow the slicer to retrieve full target source from the repository at slice time. Manifest parsers emit asset-reference rows rather than semantic code edges.
 
----
+### Edge resolution
 
-## Architecture
+Static resolution proceeds in passes: imports, inheritance, then calls. Resolution is based on indexed files and language-specific module candidates instead of unrestricted global name matching. Implemented handling includes Python relative imports and receiver inference, TS/JS path aliases and barrel exports, Rust module candidates, and C local header includes with sibling source fallback. SCIP can supplement the graph from a supplied SCIP protobuf index.
 
-```
-verigraph (binary — src/main.rs)
-│
-├── crates/lang        — single owner of language knowledge
-│   ├── LANGUAGES[]    — extension → label, fence, module_style flag
-│   ├── kinds::*       — NODE_*, EDGE_*, REF_*, ASSET_*, TIER_*, CONF_*
-│   └── tuning::*      — DEFAULT_SLICE_BUDGET, RRF_K, PARSE_CHUNK_SIZE, …
-│
-├── crates/graphdb     — single owner of the SQLite schema and all SQL
-│   ├── schema.rs      — DDL, SECONDARY_INDEXES registry, init/migrate/clean
-│   ├── sql.rs         — canonical SQL constants (FILES_UPSERT, EDGE_INSERT, …)
-│   └── rows.rs        — ParsedFile + row structs + write_parsed_file + flush_batch
-│
-├── crates/indexer     — parse pipeline (no SQL, only row emission)
-│   ├── python.rs      — tree-sitter-python → ParsedFile
-│   ├── typescript.rs  — tree-sitter-typescript + tree-sitter-javascript
-│   ├── rust_lang.rs   — tree-sitter-rust
-│   ├── c_lang.rs      — tree-sitter-c (struct/union/enum/typedef, includes)
-│   ├── manifest.rs    — typed TOML/JSON/pip/Dockerfile → AssetRow
-│   ├── binding.rs     — shared receiver-type inference (all languages)
-│   ├── parallel.rs    — rayon chunk-parse → graphdb::flush_batch
-│   └── parallel_parse.rs — worker: hash-check + parse, pure values
-│
-├── crates/resolver    — scope-strict 3-pass edge resolver + SCIP fallback
-│   ├── lib.rs         — resolve_edges_with_repo (imports → inherits → calls)
-│   ├── modules.rs     — ModuleIndex driven by indexed file set, not layout guesses
-│   └── scip_fallback  — SCIP protobuf tier (confidence 1.0, fills dynamic calls)
-│
-├── crates/slicer      — BFS token-budget packer
-│   ├── lib.rs         — slice_multi: BFS + rank + L0/L1/L2 zoom + config sub-budget
-│   └── budget.rs      — ZoomLevel, SlicedNode, ContextSlice, to_markdown
-│
-├── crates/verifier    — post-edit verification gate (Python)
-│   └── lib.rs         — syntax errors, removed symbols, broken callers, sig changes
-│
-└── crates/mcp         — MCP stdio server
-    ├── lib.rs         — 8 tools, hybrid search, migrate_db on startup
-    ├── hybrid.rs      — fastembed + Ollama backends, shared embed_node_text, RRF
-    └── watcher.rs     — notify debounce → reindex_single_file
+Edges store a kind, confidence, source tier, and semantic flag. The semantic edge kinds are `calls`, `imports`, `symbol_import`, and `inherits`. A resolved edge is evidence from static indexing; it is not a guarantee that every runtime relationship is represented.
+
+### Incremental behavior and file removal
+
+`index` re-parses files whose content hash changed and skips edge resolution when no files changed. A full repository index does not currently remove database rows for source files deleted since the previous index. When `serve --watch` is active, deletion events are handled by the watcher; without the watcher, deleted files can remain in the graph until removed by another mechanism.
+
+The watcher monitors supported source extensions and handled manifests, debounces filesystem events, reindexes changed files, and clears rows for removed files. It is intended for local development and does not provide a durable filesystem event log.
+
+## Context slicing
+
+The slicer traverses incoming and outgoing semantic relationships around target symbols, ranks nearby nodes, and packs them into the requested budget:
+
+- **L2:** the target's full source span when available and within budget.
+- **L1:** signature plus docstring/contract for nearby nodes.
+- **L0:** signature only for more distant nodes or when space is tight.
+
+Multiple targets share one budget and duplicate nodes are visited once. `--include-configs` adds related manifest facts while reserving a sub-budget for them. By default the token count is estimated using `ceil(UTF-8 byte length / 4)`, not an exact model tokenizer. Build with `--features exact-tokens` to use `cl100k_base`. The selected tokenizer can differ from the model used by a consuming agent.
+
+## Embedding search
+
+Embedding support is optional and separate from the default FTS5 search.
+
+```sh
+# Local fastembed model; build first with --features fastembed
+./target/release/verigraph embeddings --db /path/to/repository.db --backend fastembed
+
+# Ollama; build first with --features embeddings
+./target/release/verigraph embeddings --db /path/to/repository.db --backend ollama
 ```
 
-Parsers emit `ParsedFile` values only. No SQL appears in any parser file. The flush path in `graphdb::rows::flush_batch` owns every INSERT, DELETE, and index operation and runs them in the right order: bulk-clear previous rows for all changed files, insert all new rows in one transaction, derive FTS5 in one `INSERT … SELECT`.
+The MCP search tool only attempts vector reranking when invoked with `hybrid: true` and the database contains stored embeddings. Fastembed uses an in-process model. Ollama mode calls the local embedding endpoint (default `http://127.0.0.1:11434/api/embed`). The first fastembed use may require model download and cache setup.
 
----
+## Workspace map
 
-## Getting started
+| Path | Responsibility |
+|---|---|
+| `src/main.rs` | CLI definition and command dispatch. |
+| `crates/lang` | Language registry, graph constants, and shared tuning values. |
+| `crates/indexer` | Tree-sitter parsing, manifest parsing, content hashing, parallel indexing, and single-file reindex support. |
+| `crates/graphdb` | SQLite schema, migrations, SQL, row writers, and batch flush. |
+| `crates/resolver` | Module indexing, static edge resolution, and SCIP fallback. |
+| `crates/slicer` | Graph traversal, budget selection, token counting, and Markdown output. |
+| `crates/verifier` | Python syntax and graph-diff checks. |
+| `crates/mcp` | MCP tools, optional hybrid search, and filesystem watcher. |
+| `ui/` | Incomplete Next.js starter and graph-viewer prototype; not currently integrated with the Rust server. |
+| `results/` | Evaluation scripts and checked-in CSV/report artifacts. |
 
-```bash
-# Build — no features needed for indexing and MCP serving
-cargo build --release --bin verigraph
+## Development and evaluation
 
-# Index a repository and write client config
-./target/release/verigraph init ../my-repo --write cursor   # writes .cursor/mcp.json
-./target/release/verigraph init ../my-repo --write vscode   # writes .vscode/mcp.json
+Run the Rust workspace suite with:
 
-# Manual index (no client config output)
-./target/release/verigraph index ../my-repo \
-    --db ../my-repo/.verigraph/my-repo.db
-
-# Serve over stdio (MCP clients connect here)
-./target/release/verigraph serve \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --repo ../my-repo \
-    --watch
-
-# Slice a symbol
-./target/release/verigraph slice "src/foo/bar.py::MyClass.method" \
-    --repo ../my-repo \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --budget 1200
-
-# Slice with dependency context
-./target/release/verigraph slice "src/foo/bar.py::MyClass.method" \
-    --repo ../my-repo \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --budget 1200 \
-    --include-configs
-
-# Verify an edited file
-./target/release/verigraph verify "src/foo/bar.py" \
-    --repo ../my-repo \
-    --db ../my-repo/.verigraph/my-repo.db
-
-# Graph statistics
-./target/release/verigraph stats \
-    --db ../my-repo/.verigraph/my-repo.db
-```
-
-### Local embeddings for hybrid search (no server required)
-
-```bash
-cargo build --release --bin verigraph --features fastembed
-
-# Embed all func/class nodes — downloads BGE-Small-EN-v1.5-Q once to .fastembed_cache
-./target/release/verigraph embeddings \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --backend fastembed \
-    --batch 64
-
-# Resumable: re-running skips already-embedded nodes (exits in milliseconds)
-./target/release/verigraph embeddings \
-    --db ../my-repo/.verigraph/my-repo.db \
-    --backend fastembed \
-    --batch 64
-```
-
----
-
-## Testing
-
-```bash
-cargo build --release --bin verigraph
-
-# ── Full fresh index (parse + resolve, all files) ───────────────────────────
-rm -f /tmp/vg_req.db* /tmp/vg_dj.db* /tmp/vg_n8n.db* /tmp/vg_ar.db*
-time ./target/release/verigraph index ../requests     --db /tmp/vg_req.db
-time ./target/release/verigraph index ../django       --db /tmp/vg_dj.db
-time ./target/release/verigraph index ../n8n          --db /tmp/vg_n8n.db
-time ./target/release/verigraph index ../awesome-rust --db /tmp/vg_ar.db
-
-# ── Incremental rerun (should print "No changed files; skipped edge resolution")
-time ./target/release/verigraph index ../django --db /tmp/vg_dj.db
-time ./target/release/verigraph index ../n8n    --db /tmp/vg_n8n.db
-
-# ── Edge count + FTS invariant check ────────────────────────────────────────
-python3 - <<'PY'
-import sqlite3
-
-EXPECTED = {
-    "requests": {"calls": 699,    "imports": 106,   "inherits": 40},
-    "django":   {"calls": 38769,  "imports": 8776,  "inherits": 5412},
-    "n8n":      {"calls": 114746, "imports": 58299, "inherits": 1314},
-}
-REPOS = [
-    ("requests", "/tmp/vg_req.db"),
-    ("django",   "/tmp/vg_dj.db"),
-    ("n8n",      "/tmp/vg_n8n.db"),
-]
-for name, path in REPOS:
-    c = sqlite3.connect(path)
-    nodes = c.execute("SELECT COUNT(*) FROM nodes WHERE kind != 'file'").fetchone()[0]
-    fts   = c.execute("SELECT COUNT(*) FROM kb_fts").fetchone()[0]
-    dup   = c.execute("SELECT COUNT(*) FROM (SELECT node_id FROM kb_fts GROUP BY node_id HAVING COUNT(*) > 1)").fetchone()[0]
-    edges = dict(c.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
-    ok = nodes == fts and dup == 0
-    parity = all(edges.get(k, 0) == v for k, v in EXPECTED[name].items())
-    print(f"{name}: FTS={'✓' if ok else '✗'}  edges={'✓' if parity else '✗'}  {edges}")
-PY
-
-# ── Retrieval smoke tests ────────────────────────────────────────────────────
-./target/release/verigraph slice "src/requests/api.py::request" \
-    --repo ../requests --db /tmp/vg_req.db --budget 800
-
-./target/release/verigraph slice "src/requests/api.py::request" \
-    --repo ../requests --db /tmp/vg_req.db --budget 800 --include-configs
-
-./target/release/verigraph verify "src/requests/adapters.py" \
-    --repo ../requests --db /tmp/vg_req.db
-
-# ── Unit + integration suite (22 tests) ─────────────────────────────────────
+```sh
 cargo test --workspace
 ```
 
-The test suite covers C struct/typedef/include/call mapping and header/source sibling resolution, Python/TS/JS/JSX receiver-type inference, `async def` indexing, duplicate-node non-cascade, parallel-path FTS invariants and skip-rerun, Cargo/pyproject/requirements/package.json typed manifest parsing, recursive inheritance BFS, SCIP fallback, MCP stdio protocol smoke test, watcher live-reindex smoke test, and the full E2E pipeline (index → resolve → verify → stale-FTS re-index check).
+The repository's evaluation scripts and recorded outputs are under `results/`. Benchmark numbers depend on the repository snapshot, machine, enabled features, and database state; regenerate them before treating old result files as current performance claims. This README does not publish fixed indexing or retrieval scores.
 
----
+## Limitations to keep in mind
 
-## Supported languages
+- Static analysis cannot reliably resolve all dynamic, reflective, generated, or runtime-dependent behavior.
+- `verify` and `verigraph_verify_file` currently support Python only.
+- A full reindex does not reconcile deleted files unless watcher cleanup or another deletion path is used.
+- Token budgets use a byte-based heuristic unless built with `exact-tokens`.
+- No HTTP API or working browser graph application is currently implemented; the `ui/` directory is a prototype.
+- Dead-code and hotspot output depends on graph completeness and should guide investigation rather than be treated as authoritative.
 
-| Language | Parser | Notes |
-|---|---|---|
-| Python | tree-sitter-python | `async def`, decorators, `self`/`cls`/`super()` resolution, receiver inference |
-| TypeScript | tree-sitter-typescript | Generics stripped, `extends`/`implements`, barrel re-exports |
-| TSX | tree-sitter-typescript (TSX grammar) | JSX heritage extraction |
-| JavaScript | tree-sitter-javascript | Covers JSX natively; `mjs`/`cjs`/`js` |
-| JSX | tree-sitter-javascript | Same grammar, routed by extension |
-| Rust | tree-sitter-rust | struct/enum/trait → class, impl blocks, `use` declarations, macros skipped |
-| C / headers | tree-sitter-c | struct/union/enum/typedef → class, `function_definition` → func (prototypes skipped), local `#include "…"` resolves header-first with sibling-`.c` symbol fallback, system `<…>` includes excluded, `static` stays file-scoped, build dirs skipped |
+## License status
 
-Manifest files (`Cargo.toml`, `pyproject.toml`, `requirements*.txt`, `package.json`, `Dockerfile`) are parsed with typed deserializers, not tree-sitter, and produce `asset_refs` rows only.
-
----
-
-## License
-
-Apache 2.0
+The previous README claimed Apache-2.0, but this checkout has no `LICENSE` file. Confirm the intended license and add its license text before publishing a release.
