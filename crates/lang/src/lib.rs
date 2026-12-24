@@ -188,6 +188,78 @@ pub mod tuning {
     pub const WATCH_DEBOUNCE_MS: u64 = 250;
 }
 
+// ---------------------------------------------------------------------------
+// External boundary: roots that never resolve inside a repository
+// ---------------------------------------------------------------------------
+
+/// Module roots that are external to any indexed repository. Resolution
+/// attempts against them are skipped before any lookup so they never pollute
+/// dropped counts or waste candidate generation. Deliberately narrow: repo
+/// package names that can also be local (e.g. `django` inside the django
+/// monorepo) are excluded from these lists.
+pub mod external {
+    const PYTHON_ROOTS: &[&str] = &[
+        "os", "sys", "json", "re", "math", "time", "typing", "collections",
+        "functools", "itertools", "pathlib", "subprocess", "logging",
+        "datetime", "unittest", "pytest", "dataclasses", "enum", "copy",
+        "io", "abc", "contextlib", "warnings", "hashlib", "uuid", "tempfile",
+        "shutil", "glob", "textwrap", "inspect", "traceback", "types",
+        "string", "random", "socket", "threading", "multiprocessing", "queue",
+        "ctypes", "platform", "statistics", "decimal", "fractions", "secrets",
+    ];
+    const JS_ROOTS: &[&str] = &[
+        "react", "react-dom", "react-router", "next", "lodash", "underscore",
+        "jest", "vitest", "mocha", "chai", "sinon", "axios", "zod", "yup",
+        "rxjs", "immutable", "moment", "dayjs", "class-validator", "typeorm",
+        "prisma", "fs", "path", "http", "https", "url", "util", "stream",
+        "events", "crypto", "zlib", "buffer", "os", "process", "child_process",
+        "worker_threads", "node", "console", "assert", "querystring", "punycode",
+    ];
+    const RUST_ROOTS: &[&str] = &[
+        "std", "core", "alloc", "proc_macro", "test", "serde", "tokio",
+        "anyhow", "thiserror", "clap", "rayon", "tracing", "log",
+    ];
+
+    /// First path segment of a specifier (`a/b`, `a.b.c`, `a::b` alike).
+    pub fn module_root(module_path: &str) -> &str {
+        let trimmed = module_path
+            .trim_start_matches("./")
+            .trim_start_matches("../");
+        // Scoped JS packages: `@org/pkg/…` → `pkg`.
+        let unscoped = match trimmed.strip_prefix('@') {
+            Some(rest) => match rest.split_once('/') {
+                Some((_, pkg)) => pkg,
+                None => rest,
+            },
+            None => trimmed,
+        };
+        unscoped
+            .split(|c: char| matches!(c, '/' | '.' | ':'))
+            .next()
+            .unwrap_or("")
+    }
+
+    /// True when the specifier's root names a known external package/stdlib.
+    /// True when the specifier's root names a known external package/stdlib.
+    /// A case-insensitive Python fallback recognizes capitalized class bases
+    /// (`Enum`, `ABC`, `IO`) without listing every spelling.
+    pub fn is_external_root(root: &str) -> bool {
+        if PYTHON_ROOTS.contains(&root)
+            || JS_ROOTS.contains(&root)
+            || RUST_ROOTS.contains(&root)
+        {
+            return true;
+        }
+        let lowered = root.to_ascii_lowercase();
+        PYTHON_ROOTS.iter().any(|candidate| *candidate == lowered)
+    }
+
+    /// Convenience predicate for a full specifier.
+    pub fn is_external_module(module_path: &str) -> bool {
+        is_external_root(module_root(module_path))
+    }
+}
+
 /// Directory names never indexed or watched, regardless of gitignore state.
 /// True when a repo-relative path belongs to the C family (.c/.h).
 pub fn is_c_path(path: &str) -> bool {

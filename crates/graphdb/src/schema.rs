@@ -28,6 +28,10 @@ pub const SECONDARY_INDEXES: &[IndexSpec] = &[
     IndexSpec { name: "idx_imports_symbol", table: "imports", create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name)" },
     IndexSpec { name: "idx_edges_outbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind)" },
     IndexSpec { name: "idx_edges_inbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind)" },
+    // Covering indexes: trace_callers / trace_callees / BFS hops become
+    // index-only scans — no bounce back to the edges heap for kind/dst.
+    IndexSpec { name: "idx_edges_src_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_src_cover ON edges(src_id, kind, dst_id, is_semantic)" },
+    IndexSpec { name: "idx_edges_dst_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_dst_cover ON edges(dst_id, kind, src_id, is_semantic)" },
     IndexSpec { name: "idx_unresolved_file", table: "unresolved_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)" },
     IndexSpec { name: "idx_asset_refs_src", table: "asset_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file)" },
 ];
@@ -39,6 +43,8 @@ pub fn create_secondary_indexes(conn: &Connection) -> Result<()> {
     for index in SECONDARY_INDEXES {
         conn.execute_batch(index.create_sql)?;
     }
+    // Refresh planner statistics so covering indexes are actually chosen.
+    let _ = conn.execute_batch("ANALYZE;");
     Ok(())
 }
 
@@ -213,6 +219,20 @@ pub fn database_is_clean(conn: &Connection) -> Result<bool> {
         .collect::<Vec<_>>()
         .join(" AND ");
     Ok(conn.query_row(&format!("SELECT {predicate}"), [], |row| row.get(0))?)
+}
+
+/// Read-path tuning for hot query connections (MCP server, future UI).
+/// Applies mmap, a large page cache, and memory-resident temp storage so
+/// warm queries stay off disk. Safe on writer connections too; `query_only`
+/// is deliberately NOT set here because the MCP connection also writes
+/// (reindex_file, embeddings).
+pub fn tune_read_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -65536;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
 }
 
 /// Refresh inbound/outbound call degree counters after edge resolution.

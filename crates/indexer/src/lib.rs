@@ -776,6 +776,55 @@ render(<Card title=\"x\" />);
     }
 
     #[test]
+    fn python_decorator_emits_call_ref() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let src = b"import dataclasses\nfrom flask import app\n\n@dataclasses.dataclass\n@app.route('/ping')\nclass Ping:\n    x: int = 0\n";
+        write_fixture(&conn, "a.py", src);
+        let refs: Vec<String> = conn
+            .prepare("SELECT raw_symbol FROM unresolved_refs WHERE kind = 'calls' AND file_path = 'a.py'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(refs.iter().any(|r| r.contains("dataclasses.dataclass")), "expected @dataclasses.dataclass ref, got {refs:?}");
+        assert!(refs.iter().any(|r| r.contains("app.route")), "expected @app.route ref, got {refs:?}");
+    }
+
+    #[test]
+    fn jsx_component_emits_call_ref() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let src = b"import React from 'react';\nimport { Button } from './Button';\nexport function Page() {\n  return <Button onClick={handleSave} />;\n}\n";
+        write_fixture(&conn, "a.tsx", src);
+        let refs: Vec<String> = conn
+            .prepare("SELECT raw_symbol FROM unresolved_refs WHERE kind = 'calls' AND file_path = 'a.tsx'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(refs.iter().any(|r| r == "Button"), "expected JSX Button ref, got {refs:?}");
+    }
+
+    #[test]
+    fn c_struct_field_function_pointer_emits_call_ref() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let src = b"typedef void (*cb_t)(void);\nstruct Ops { cb_t on_data; };\nvoid handle_data(void) {}\nvoid setup(void) {\n    struct Ops o = { .on_data = handle_data };\n}\n";
+        write_fixture(&conn, "a.c", src);
+        let refs: Vec<String> = conn
+            .prepare("SELECT raw_symbol FROM unresolved_refs WHERE kind = 'calls' AND file_path = 'a.c'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(refs.iter().any(|r| r == "handle_data"), "expected struct-field callback ref to handle_data, got {refs:?}");
+    }
+
+    #[test]
     fn manifest_and_rust_fixtures_flow_through_the_shared_writer() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();

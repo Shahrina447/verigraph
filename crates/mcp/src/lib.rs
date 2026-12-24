@@ -178,6 +178,11 @@ impl VerigraphServer {
             // and trace tools query those columns, so migrate before serving.
             eprintln!("[verigraph] schema migration failed: {error}");
         }
+        // Read-path tuning: mmap + 64 MB page cache + memory temp store so
+        // warm trace/search queries stay off disk (sub-millisecond targets).
+        if let Err(error) = graphdb::tune_read_connection(&conn) {
+            eprintln!("[verigraph] read-path tuning failed: {error}");
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             repo_root,
