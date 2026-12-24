@@ -52,6 +52,9 @@ pub struct ParsedFile {
     pub language: &'static str,
     pub size_bytes: i64,
     pub total_lines: i64,
+    /// True when tree-sitter produced ERROR/MISSING nodes during parsing.
+    /// Partial results are still indexed; callers can mark the DB row.
+    pub has_parse_error: bool,
     nodes: Vec<NodeRow>,
     imports: Vec<ImportRow>,
     refs: Vec<RefRow>,
@@ -66,6 +69,7 @@ impl ParsedFile {
             language,
             size_bytes: source.len() as i64,
             total_lines,
+            has_parse_error: false,
             nodes: Vec::new(),
             imports: Vec::new(),
             refs: Vec::new(),
@@ -110,6 +114,32 @@ impl ParsedFile {
     pub fn assets(&self) -> &[AssetRow] {
         &self.assets
     }
+}
+
+/// Record a file that was considered but not indexed, for 100% accountability.
+pub fn write_skipped_file(
+    conn: &Connection,
+    file_path: &str,
+    reason: lang::SkipReason,
+    size_bytes: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO skipped_files (file_path, reason, size_bytes, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![file_path, reason.as_str(), size_bytes, now])?;
+    Ok(())
+}
+
+/// Mark a file as having had parse errors (tree-sitter ERROR nodes).
+/// Does not block indexing — partial results are still written.
+pub fn mark_parse_error(conn: &Connection, file_path: &str) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE files SET has_parse_error = 1 WHERE file_path = ?1",
+    )?
+    .execute(params![file_path])?;
+    Ok(())
 }
 
 /// Write one parsed file into the database. Must run inside an open

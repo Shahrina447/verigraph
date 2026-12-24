@@ -197,3 +197,106 @@ pub fn is_c_path(path: &str) -> bool {
 pub const IGNORED_DIR_NAMES: &[&str] = &[
     ".git", "__pycache__", ".venv", "venv", "node_modules", "target",
 ];
+
+// ---------------------------------------------------------------------------
+// File classification: skip reasons, binary detection, shebang routing
+// ---------------------------------------------------------------------------
+
+/// Reason a file was not fully indexed. Stored in `skipped_files.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Binary,
+    TooLarge,
+    ParseError,
+    UnsupportedExt,
+    Ignored,
+    Encoding,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binary       => "binary",
+            Self::TooLarge     => "too_large",
+            Self::ParseError   => "parse_error",
+            Self::UnsupportedExt => "unsupported_ext",
+            Self::Ignored      => "ignored",
+            Self::Encoding     => "encoding",
+        }
+    }
+}
+
+/// Maximum file size to index (10 MB). Larger files are recorded as skipped.
+pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Return true when the first 8 KB of a file contains a null byte (binary).
+pub fn is_binary(bytes: &[u8]) -> bool {
+    let probe = &bytes[..bytes.len().min(8192)];
+    probe.contains(&0u8)
+}
+
+/// Detect language from a shebang line (first line starting with `#!`).
+/// Returns the `files.language` label or `None` if unrecognised.
+pub fn shebang_language(bytes: &[u8]) -> Option<&'static str> {
+    if !bytes.starts_with(b"#!") {
+        return None;
+    }
+    let first_line = bytes.split(|&b| b == b'\n').next()?;
+    let line = std::str::from_utf8(first_line).ok()?;
+    if line.contains("python") { return Some(LANGUAGE_PYTHON); }
+    if line.contains("node") || line.contains("deno") { return Some(LANGUAGE_JAVASCRIPT); }
+    if line.contains("bash") || line.contains("sh") { return Some("shell"); }
+    if line.contains("ruby") { return Some("ruby"); }
+    if line.contains("perl") { return Some("perl"); }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 / Tier 3 extension classification
+// ---------------------------------------------------------------------------
+
+/// Tier 2: text languages without a full grammar yet.
+/// Files get a file node + FTS content indexing but no call-graph edges.
+pub const TIER2_EXTENSIONS: &[(&str, &str)] = &[
+    ("sh", "shell"),  ("bash", "shell"), ("zsh", "shell"),
+    ("rb", "ruby"),   ("go", "go"),      ("java", "java"),
+    ("kt", "kotlin"), ("swift", "swift"),("php", "php"),
+    ("cs", "csharp"), ("cpp", "cpp"),    ("cc", "cpp"),
+    ("cxx", "cpp"),   ("hpp", "cpp"),
+    ("sql", "sql"),   ("graphql", "graphql"), ("gql", "graphql"),
+    ("proto", "protobuf"),
+];
+
+/// Tier 3: config / doc assets — file-level only, stored in asset_refs / FTS.
+pub const TIER3_EXTENSIONS: &[(&str, &str)] = &[
+    ("yaml", "yaml"), ("yml", "yaml"),
+    ("json", "json"), ("jsonc", "json"),
+    ("toml", "toml"), ("ini", "ini"), ("cfg", "ini"), ("conf", "ini"),
+    ("env", "env"),   ("envrc", "env"),
+    ("md", "markdown"), ("mdx", "markdown"), ("rst", "markdown"),
+    ("txt", "text"),
+    ("dockerfile", "dockerfile"),
+    ("makefile", "makefile"), ("mk", "makefile"),
+    ("xml", "xml"), ("html", "html"), ("htm", "html"),
+    ("css", "css"), ("scss", "css"), ("less", "css"),
+    ("svg", "svg"),
+];
+
+/// The config tier language label (kept for compatibility).
+pub const LANGUAGE_TEXT: &str = "text";
+
+/// Return the tier-2 language label for an extension, if any.
+pub fn tier2_language(ext: &str) -> Option<&'static str> {
+    let ext_lc = ext.to_ascii_lowercase();
+    TIER2_EXTENSIONS.iter()
+        .find(|(e, _)| *e == ext_lc.as_str())
+        .map(|(_, lang)| *lang)
+}
+
+/// Return the tier-3 language label for an extension, if any.
+pub fn tier3_language(ext: &str) -> Option<&'static str> {
+    let ext_lc = ext.to_ascii_lowercase();
+    TIER3_EXTENSIONS.iter()
+        .find(|(e, _)| *e == ext_lc.as_str())
+        .map(|(_, lang)| *lang)
+}

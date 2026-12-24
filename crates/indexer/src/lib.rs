@@ -27,6 +27,10 @@ use xxhash_rust::xxh3::xxh3_64;
 pub struct IndexStats {
     pub indexed: usize,
     pub skipped: usize,
+    pub skipped_binary: usize,
+    pub skipped_too_large: usize,
+    pub skipped_unsupported: usize,
+    pub has_parse_errors: usize,
 }
 
 /// Language parser trait — one implementation per indexed language surface.
@@ -159,19 +163,28 @@ fn index_file_inner(
     rel_path: &str,
     now: i64,
 ) -> Result<bool> {
-    // Unroutable files (unknown extension, unhandled manifest) are skips.
-    let routable = manifest::is_manifest(rel_path)
-        || Path::new(rel_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(lang::is_indexed_extension);
-    if !routable {
+    let full_path = repo_root.join(rel_path);
+    let bytes = fs::read(&full_path)?;
+    let size = bytes.len();
+
+    // ── Too large ────────────────────────────────────────────────────────────
+    if size > lang::MAX_FILE_BYTES {
+        graphdb::rows::write_skipped_file(
+            conn, rel_path, lang::SkipReason::TooLarge, Some(size as i64), now,
+        )?;
         return Ok(false);
     }
 
-    let bytes = fs::read(repo_root.join(rel_path))?;
-    let hash = content_hash(&bytes);
+    // ── Binary detection ─────────────────────────────────────────────────────
+    if lang::is_binary(&bytes) {
+        graphdb::rows::write_skipped_file(
+            conn, rel_path, lang::SkipReason::Binary, Some(size as i64), now,
+        )?;
+        return Ok(false);
+    }
 
+    // ── Hash check (unchanged file) ──────────────────────────────────────────
+    let hash = content_hash(&bytes);
     let existing: Option<String> = conn
         .prepare_cached(graphdb::sql::FILE_HASH_LOOKUP)?
         .query_row(params![rel_path], |row| row.get(0))
@@ -180,9 +193,75 @@ fn index_file_inner(
         return Ok(false);
     }
 
-    let parsed = parse_file(rel_path, &bytes)?;
-    graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-    Ok(true)
+    // ── Determine how to index this file ─────────────────────────────────────
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Tier 1: manifest (asset_refs only)
+    if manifest::is_manifest(rel_path) {
+        let parsed = manifest::parse_manifest(rel_path, &bytes)?;
+        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+        return Ok(true);
+    }
+
+    // Tier 1: full AST parser
+    if let Some(parser) = parser_for_extension(&ext) {
+        // Use lossy UTF-8 to avoid dropping files with legacy encodings
+        let source = String::from_utf8_lossy(&bytes);
+        let source_bytes = source.as_bytes();
+        let mut parsed = parser.parse_file(rel_path, source_bytes)?;
+        if parsed.has_parse_error {
+            graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+            graphdb::rows::mark_parse_error(conn, rel_path)?;
+            return Ok(true);
+        }
+        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+        return Ok(true);
+    }
+
+    // Shebang detection for extensionless files
+    let shebang_lang = lang::shebang_language(&bytes);
+    if ext.is_empty() || rel_path.rsplit('/').next().map(|n| !n.contains('.')).unwrap_or(false) {
+        if let Some(lang_label) = shebang_lang {
+            // Route to the right Tier 1 parser if we have one
+            let routed_ext = match lang_label {
+                "python"     => Some("py"),
+                "javascript" => Some("js"),
+                _            => None,
+            };
+            if let Some(rext) = routed_ext {
+                if let Some(parser) = parser_for_extension(rext) {
+                    let source = String::from_utf8_lossy(&bytes);
+                    let parsed = parser.parse_file(rel_path, source.as_bytes())?;
+                    graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    // Tier 2: outline / regex fallback for text languages without full grammar
+    if let Some(lang_label) = lang::tier2_language(&ext).or_else(|| shebang_lang) {
+        let parsed = build_text_file_node(rel_path, lang_label, &bytes);
+        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+        return Ok(true);
+    }
+
+    // Tier 3: config / doc asset — file node + FTS content, no call graph
+    if let Some(lang_label) = lang::tier3_language(&ext) {
+        let parsed = build_text_file_node(rel_path, lang_label, &bytes);
+        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
+        return Ok(true);
+    }
+
+    // No handler → record as unsupported so we have full accountability
+    graphdb::rows::write_skipped_file(
+        conn, rel_path, lang::SkipReason::UnsupportedExt, Some(size as i64), now,
+    )?;
+    Ok(false)
 }
 
 /// Collect repo-relative, forward-slash paths of all parseable files: every
@@ -199,7 +278,9 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
         // Skip build artifacts and C/C++ build directories that gitignore may
         // not cover in vendored checkouts.
         let skip_artifact = rel.split('/').any(|segment| {
@@ -209,11 +290,56 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
                 || segment == ".deps"
                 || segment == "autom4te.cache"
         });
-        if !skip_artifact && (lang::is_indexed_extension(ext) || manifest::is_manifest(&rel)) {
+        if skip_artifact {
+            continue;
+        }
+
+        // Accept if: Tier 1 (AST parser), manifest, Tier 2, Tier 3,
+        // OR extensionless file (shebang candidate — resolved at index time).
+        let accept = lang::is_indexed_extension(&ext)
+            || manifest::is_manifest(&rel)
+            || lang::tier2_language(&ext).is_some()
+            || lang::tier3_language(&ext).is_some()
+            || (ext.is_empty() && !name.starts_with('.'));
+
+        if accept {
             candidates.push(rel);
         }
     }
     Ok(candidates)
+}
+
+/// Build a minimal ParsedFile for Tier 2/3 files: just a file node so the
+/// file is discoverable via search and slice, with the raw content in
+/// kb_l1_contract (truncated) for FTS.
+fn build_text_file_node(rel_path: &str, language: &'static str, bytes: &[u8]) -> graphdb::rows::ParsedFile {
+    use graphdb::rows::ParsedFile;
+    // Use lossy UTF-8 — these files may have legacy encodings
+    let content = String::from_utf8_lossy(bytes);
+    // Truncate to 2000 chars for FTS contract field
+    let preview: String = content.chars().take(2000).collect();
+    let total_lines = bytes.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
+
+    let mut parsed = ParsedFile::new(rel_path, language, bytes);
+    // The file node itself is inserted by write_parsed_file; we set kb_l1_contract
+    // by pushing a synthetic node that overrides the default empty contract.
+    // We use push_node with the file node id so write_parsed_file upserts with our content.
+    use graphdb::rows::NodeRow;
+    use lang::kinds;
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    parsed.push_node(NodeRow {
+        id: format!("file::{rel_path}"),
+        kind: kinds::NODE_FILE,
+        name: file_name.to_string(),
+        qualified_name: rel_path.to_string(),
+        start_line: 1,
+        end_line: total_lines,
+        start_byte: 0,
+        end_byte: bytes.len() as i64,
+        kb_l0_sig: format!("// {rel_path}"),
+        kb_l1_contract: preview,
+    });
+    parsed
 }
 
 pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStats> {
@@ -227,7 +353,7 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
     // Single-file (and empty) repositories keep the cheap serial path; the
     // watcher's per-file reindex calls index_file directly.
     if candidates.len() <= 1 {
-        let mut stats = IndexStats { indexed: 0, skipped: 0 };
+        let mut stats = IndexStats { indexed: 0, skipped: 0, skipped_binary: 0, skipped_too_large: 0, skipped_unsupported: 0, has_parse_errors: 0 };
         let tx = conn.unchecked_transaction()?;
         for rel_path in &candidates {
             match index_file_inner(&tx, repo_root, rel_path, now)? {

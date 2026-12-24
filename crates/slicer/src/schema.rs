@@ -4,5 +4,5 @@ pub use graphdb::schema::{
     database_is_clean, 
     drop_secondary_indexes,
      init_db, is_semantic_kind, migrate_db,
-    refresh_call_count
+    refresh_call_counts
 };

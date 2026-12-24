@@ -9,7 +9,8 @@ use rusqlite::{Connection, Result};
 /// Core graph tables in dependency-safe order. Anything that must enumerate
 /// "all tables" (clean-database detection, migrations) iterates this list.
 pub const TABLES: &[&str] = &[
-    "files", "nodes", "imports", "edges", "unresolved_refs", "kb_fts", "asset_refs",
+    "files", "nodes", "imports", "edges", "unresolved_refs", "kb_fts",
+    "asset_refs", "skipped_files",
 ];
 
 /// Secondary indexes as a registry so creation, bulk-load drop/recreate,
@@ -63,7 +64,18 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             content_hash    TEXT NOT NULL,      -- XXH3-64 hex digest of raw file bytes
             language        TEXT NOT NULL,      -- labels from the `lang` registry
             size_bytes       INTEGER NOT NULL,
-            last_indexed_at INTEGER NOT NULL    -- Unix timestamp (seconds)
+            last_indexed_at INTEGER NOT NULL,   -- Unix timestamp (seconds)
+            has_parse_error INTEGER NOT NULL DEFAULT 0  -- 1 when tree-sitter saw ERROR nodes
+        );
+
+        -- Every file that was considered but not fully indexed. Guarantees 100%
+        -- file accountability: indexed + skipped covers the whole repo walk.
+        CREATE TABLE IF NOT EXISTS skipped_files (
+            file_path   TEXT PRIMARY KEY,
+            reason      TEXT NOT NULL,  -- 'binary' | 'too_large' | 'parse_error' |
+                                        --  'unsupported_ext' | 'ignored' | 'encoding'
+            size_bytes  INTEGER,
+            last_seen_at INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS nodes (
@@ -145,6 +157,24 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 
 /// Apply pending schema migrations on an existing database. Safe on a fresh DB.
 pub fn migrate_db(conn: &Connection) -> Result<()> {
+    // Migrate: add has_parse_error column to files
+    let has_parse_error: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'has_parse_error'")?
+        .exists([])?;
+    if !has_parse_error {
+        conn.execute_batch(
+            "ALTER TABLE files ADD COLUMN has_parse_error INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    // Migrate: add skipped_files table
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS skipped_files (
+            file_path    TEXT PRIMARY KEY,
+            reason       TEXT NOT NULL,
+            size_bytes   INTEGER,
+            last_seen_at INTEGER NOT NULL
+        );",
+    )?;
     let has_is_semantic: bool = conn
         .prepare("SELECT 1 FROM pragma_table_info('edges') WHERE name = 'is_semantic'")?
         .exists([])?;

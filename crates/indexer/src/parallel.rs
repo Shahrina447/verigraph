@@ -92,7 +92,7 @@ pub(crate) fn index_parallel(
             started.elapsed().as_secs_f32(),
         );
 
-        Ok(IndexStats { indexed, skipped })
+        Ok(IndexStats { indexed, skipped, skipped_binary: 0, skipped_too_large: 0, skipped_unsupported: 0, has_parse_errors: 0 })
     })();
 
     if clean_database {
