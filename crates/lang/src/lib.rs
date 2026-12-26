@@ -220,6 +220,29 @@ pub mod external {
         "anyhow", "thiserror", "clap", "rayon", "tracing", "log",
     ];
 
+    /// Python built-in functions and types that never exist as indexed nodes.
+    /// These are bare calls: `len(x)`, `str(x)`, `isinstance(x, T)` etc.
+    const PYTHON_BUILTINS: &[&str] = &[
+        "abs","all","any","ascii","bin","bool","breakpoint","bytearray","bytes",
+        "callable","chr","classmethod","compile","complex","delattr","dict",
+        "dir","divmod","enumerate","eval","exec","filter","float","format",
+        "frozenset","getattr","globals","hasattr","hash","help","hex","id",
+        "input","int","isinstance","issubclass","iter","len","list","locals",
+        "map","max","memoryview","min","next","object","oct","open","ord",
+        "pow","print","property","range","repr","reversed","round","set",
+        "setattr","slice","sorted","staticmethod","str","sum","super","tuple",
+        "type","vars","zip",
+        // Common test-only names that are never repo symbols
+        "patch","Mock","MagicMock","AsyncMock","sentinel","call","ANY",
+        // Common HA / async patterns that resolve trivially as external
+        "timedelta","datetime","date","time","asyncio","aiohttp","voluptuous",
+    ];
+
+    /// True when `name` is a Python built-in function/type (bare, no dot).
+    pub fn is_python_builtin(name: &str) -> bool {
+        PYTHON_BUILTINS.contains(&name)
+    }
+
     /// First path segment of a specifier (`a/b`, `a.b.c`, `a::b` alike).
     pub fn module_root(module_path: &str) -> &str {
         let trimmed = module_path

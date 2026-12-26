@@ -24,9 +24,12 @@ pub struct ResolveStats {
     pub resolved_imports: usize,
     pub resolved_inherits: usize,
     pub dropped_external_or_ambiguous: usize,
-    /// External stdlib/package references skipped before any lookup, so they
-    /// neither pollute the dropped count nor pay candidate-generation cost.
+    /// External stdlib/package/builtin references skipped before lookup.
     pub external_skipped: usize,
+    /// Broken down drop reasons for diagnostics
+    pub dropped_builtin: usize,
+    pub dropped_ambiguous: usize,
+    pub dropped_unknown_receiver: usize,
 }
 
 pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
@@ -46,6 +49,9 @@ pub fn resolve_edges_with_repo(
         resolved_inherits: 0,
         dropped_external_or_ambiguous: 0,
         external_skipped: 0,
+        dropped_builtin: 0,
+        dropped_ambiguous: 0,
+        dropped_unknown_receiver: 0,
     };
 
     // Pass 1a — imports → file-level `imports` edges + symbol-level
@@ -193,6 +199,15 @@ pub fn resolve_edges_with_repo(
             .unwrap_or("")
             .trim_end_matches("()")
             .to_string();
+
+        // Skip Python built-ins (len, str, isinstance, etc.) — these are never
+        // indexed nodes. Check before the more expensive external-module lookup.
+        if lang::external::is_python_builtin(&call_head) {
+            stats.external_skipped += 1;
+            stats.dropped_builtin += 1;
+            continue;
+        }
+
         if lang::external::is_external_module(&call_head) {
             stats.external_skipped += 1;
             continue;
@@ -247,12 +262,32 @@ fn resolve_call(
     if matches!(head, "self" | "cls" | "this") {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             let bare = method.split('.').next().unwrap_or(method);
-            if let Some(id) =
-                find_node(conn, &format!("{file_path}::{class_name}.{bare}"))?
-            {
+
+            // Direct method on this class
+            if let Some(id) = find_node(conn, &format!("{file_path}::{class_name}.{bare}"))? {
                 return Ok(Some(id));
             }
-            return find_in_parents(conn, file_path, class_name, bare);
+            // Walk inheritance chain
+            if let Some(id) = find_in_parents(conn, file_path, class_name, bare)? {
+                return Ok(Some(id));
+            }
+            // Chained: self.attr.method() — `bare` is an attribute, `method` has more segments.
+            // Try resolving `self.attr` as an imported type annotation, then look up method.
+            if method.contains('.') {
+                // e.g. self.coordinator.async_request_refresh
+                // → coordinator is a field, next segment is the method
+                let segs: Vec<&str> = method.split('.').collect();
+                if segs.len() >= 2 {
+                    let field_name = segs[0];
+                    let chained_method = segs[segs.len() - 1];
+                    // Look up `FieldType.method` by scanning type annotations in this file
+                    if let Some(id) = resolve_self_field_method(
+                        conn, file_path, class_name, field_name, chained_method,
+                    )? {
+                        return Ok(Some(id));
+                    }
+                }
+            }
         }
         return Ok(None);
     }
@@ -289,6 +324,69 @@ fn resolve_call(
         return Ok(Some(id));
     }
     find_imported_target(conn, index, file_path, head, None)
+}
+
+// ---------------------------------------------------------------------------
+// Chained self.field.method() resolution via __init__ type annotations
+// ---------------------------------------------------------------------------
+
+/// For `self.coordinator.async_request_refresh()`, find the type of
+/// `self.coordinator` by scanning `__init__` parameter annotations or
+/// `import` rows for a matching class name, then look up the method on it.
+fn resolve_self_field_method(
+    conn: &Connection,
+    file_path: &str,
+    class_name: &str,
+    _field_name: &str,
+    method: &str,
+) -> Result<Option<String>> {
+    // Strategy: scan ALL classes in this file and its imports for the method.
+    // This handles HA-style `self.coordinator.async_request_refresh()` where
+    // the coordinator type is defined in the same package.
+
+    // 1. Same-file: any class that has this method
+    let local_id = conn
+        .prepare_cached(
+            "SELECT id FROM nodes
+             WHERE file_path = ?1
+               AND kind = 'func'
+               AND name = ?2
+             LIMIT 1",
+        )?
+        .query_row(params![file_path, method], |r| r.get::<_, String>(0))
+        .optional()?;
+    if let Some(id) = local_id {
+        return Ok(Some(id));
+    }
+
+    // 2. Direct parent of enclosing class (most common HA pattern: entity base classes)
+    if let Some(id) = find_in_parents(conn, file_path, class_name, method)? {
+        return Ok(Some(id));
+    }
+
+    // 3. Imported classes in this file — unique method match only
+    let imported_method: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT n.id FROM imports i
+             JOIN nodes n ON (
+                 n.file_path = (
+                     SELECT f.file_path FROM nodes f
+                     WHERE f.id = i.resolved_node_id
+                 )
+                 AND n.name = ?2
+                 AND n.kind = 'func'
+             )
+             WHERE i.file_path = ?1
+               AND i.resolved_node_id IS NOT NULL
+             LIMIT 2",
+        )?;
+        let rows = stmt.query_map(params![file_path, method], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if imported_method.len() == 1 {
+        return Ok(Some(imported_method.into_iter().next().unwrap()));
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------

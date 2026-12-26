@@ -283,12 +283,14 @@ fn main() -> Result<()> {
                     resolve_started.elapsed().as_secs_f32()
                 );
                 println!(
-                    "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {} | External skipped: {}",
+                    "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {} | External/builtin skipped: {} (builtins: {}, ambiguous: {})",
                     r_stats.resolved_calls,
                     r_stats.resolved_imports,
                     r_stats.resolved_inherits,
                     r_stats.dropped_external_or_ambiguous,
                     r_stats.external_skipped,
+                    r_stats.dropped_builtin,
+                    r_stats.dropped_ambiguous,
                 );
             }
 
