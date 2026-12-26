@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+tests/components/incomfort/conftest.py::MockRoom.override,8344,5896,11046262,1199,100.0,37,19604
+homeassistant/core.py::callback,8183,3324,10002869,1199,100.0,32,17840
+homeassistant/setup.py::async_setup_component,7085,1302,7221711,1200,100.0,28,8426
+packages/pytest-homeassistant/pytest_homeassistant/common.py::async_fire_time_changed,4192,1536,7011092,1200,100.0,37,6506
+packages/pytest-homeassistant/pytest_homeassistant/plugins.py::hass_ws_client,2055,365,3024983,1200,100.0,29,2779
+homeassistant/config_entries.py::ConfigFlow.async_show_form,2017,878,1702461,1200,99.9,43,4218
+homeassistant/helpers/entity.py::Entity.async_write_ha_state,1923,896,2233651,1199,99.9,37,3130
+homeassistant/helpers/aiohttp_client.py::async_get_clientsession,1759,791,1440903,1199,99.9,38,2649
+homeassistant/config_entries.py::ConfigFlow.async_create_entry,1143,893,1721784,1200,99.9,43,4801
+homeassistant/config_entries.py::ConfigFlow.async_set_unique_id,1102,596,1152621,1199,99.9,32,2892

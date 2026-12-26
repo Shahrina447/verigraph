@@ -41,6 +41,14 @@ struct CallNodeIndex {
     global_by_name: HashMap<String, Option<String>>,
 }
 
+enum CallResolution {
+    Resolved(String),
+    Dropped {
+        ambiguous: bool,
+        unknown_receiver: bool,
+    },
+}
+
 fn insert_unique<K: Eq + Hash>(map: &mut HashMap<K, Option<String>>, key: K, id: &str) {
     map.entry(key)
         .and_modify(|slot| *slot = None)
@@ -305,6 +313,11 @@ pub fn resolve_edges_with_repo(
             .trim_end_matches("()")
             .to_string();
 
+        if file_path.ends_with(".py") && lang::external::is_python_test_assertion(&raw_symbol) {
+            stats.external_skipped += 1;
+            continue;
+        }
+
         // Skip Python built-ins (len, str, isinstance, etc.) — these are never
         // indexed nodes. Check before the more expensive external-module lookup.
         if lang::external::is_python_builtin(&call_head) {
@@ -317,7 +330,7 @@ pub fn resolve_edges_with_repo(
             stats.external_skipped += 1;
             continue;
         }
-        let target = resolve_call(
+        let resolution = resolve_call(
             conn,
             &index,
             &call_nodes,
@@ -325,22 +338,34 @@ pub fn resolve_edges_with_repo(
             &file_path,
             enclosing_class.as_deref(),
         )?;
-        if let Some(dst_id) = target {
-            db_rows::insert_edge(
-                conn,
-                db_rows::EdgeInput {
-                    src_id: &src_id,
-                    dst_id: &dst_id,
-                    kind: kinds::EDGE_CALLS,
-                    call_line: Some(line),
-                    call_expr: Some(&raw_symbol),
-                    confidence: kinds::CONF_AST_SCOPE,
-                    source_tier: kinds::TIER_AST_SCOPE,
-                },
-            )?;
-            stats.resolved_calls += 1;
-        } else {
-            stats.dropped_external_or_ambiguous += 1;
+        match resolution {
+            CallResolution::Resolved(dst_id) => {
+                db_rows::insert_edge(
+                    conn,
+                    db_rows::EdgeInput {
+                        src_id: &src_id,
+                        dst_id: &dst_id,
+                        kind: kinds::EDGE_CALLS,
+                        call_line: Some(line),
+                        call_expr: Some(&raw_symbol),
+                        confidence: kinds::CONF_AST_SCOPE,
+                        source_tier: kinds::TIER_AST_SCOPE,
+                    },
+                )?;
+                stats.resolved_calls += 1;
+            }
+            CallResolution::Dropped {
+                ambiguous,
+                unknown_receiver,
+            } => {
+                stats.dropped_external_or_ambiguous += 1;
+                if ambiguous {
+                    stats.dropped_ambiguous += 1;
+                }
+                if unknown_receiver {
+                    stats.dropped_unknown_receiver += 1;
+                }
+            }
         }
     }
 
@@ -360,12 +385,13 @@ fn resolve_call(
     raw_symbol: &str,
     file_path: &str,
     enclosing_class: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<CallResolution> {
     let normalized = raw_symbol.replace("->", ".");
     let (head, attr) = match normalized.split_once('.') {
         Some((h, a)) => (h.trim(), Some(a.trim())),
         None => (normalized.trim(), None),
     };
+    let mut ambiguous = false;
 
     // self.method() / cls.method() / this.method()
     if matches!(head, "self" | "cls" | "this") {
@@ -374,11 +400,11 @@ fn resolve_call(
 
             // Direct method on this class
             if let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{bare}")) {
-                return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
             }
             // Walk inheritance chain
             if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, bare)? {
-                return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
             }
             // Chained: self.attr.method() — `bare` is an attribute, `method` has more segments.
             // Try resolving `self.attr` as an imported type annotation, then look up method.
@@ -398,64 +424,98 @@ fn resolve_call(
                         field_name,
                         chained_method,
                     )? {
-                        return Ok(Some(id));
+                        return Ok(CallResolution::Resolved(id));
                     }
                 }
             }
         }
-        return Ok(None);
+        return Ok(CallResolution::Dropped {
+            ambiguous: false,
+            unknown_receiver: true,
+        });
     }
 
     // super().method()
     if head.starts_with("super(") {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             let bare = method.split('.').next().unwrap_or(method);
-            return find_in_parents(conn, call_nodes, file_path, class_name, bare);
+            if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, bare)? {
+                return Ok(CallResolution::Resolved(id));
+            }
         }
-        return Ok(None);
+        return Ok(CallResolution::Dropped {
+            ambiguous: false,
+            unknown_receiver: true,
+        });
     }
 
     if let Some(method) = attr {
         // Same-file class-qualified call (incl. receiver inference output).
         let bare = method.split('.').next().unwrap_or(method);
         if let Some(id) = call_nodes.find(file_path, &format!("{head}.{bare}")) {
-            return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
         }
         if let Some(id) = find_in_parents(conn, call_nodes, file_path, head, bare)? {
-            return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
         }
         // Module-qualified / imported class-method call.
         if let Some(id) = find_imported_target(conn, index, file_path, head, Some(method))? {
-            return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
         }
-        // Step 4: same-package unique for method call
+            // Method calls only use an exact qualified key; a bare-name fallback
+            // could bind an unrelated method on another receiver.
         let method_sym = format!("{head}.{bare}");
-        if let Some(id) = find_same_package_unique(call_nodes, file_path, &method_sym, true) {
-            return Ok(Some(id));
+            match find_same_package_match(call_nodes, file_path, &method_sym, true) {
+                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
+                Some(None) => ambiguous = true,
+                None => {}
         }
-        return Ok(None);
+            return Ok(CallResolution::Dropped {
+                ambiguous,
+                unknown_receiver: true,
+            });
     }
 
     // Bare call: enclosing class method, then module-level symbol, then imports,
     // then same-package unique match, then global unique-or-drop.
     if let Some(class_name) = enclosing_class
         && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
-            return Ok(Some(id));
+                return Ok(CallResolution::Resolved(id));
         }
     if let Some(id) = call_nodes.find(file_path, head) {
-        return Ok(Some(id));
+            return Ok(CallResolution::Resolved(id));
     }
     // Step 3: explicit imports
     if let Some(id) = find_imported_target(conn, index, file_path, head, None)? {
-        return Ok(Some(id));
+            return Ok(CallResolution::Resolved(id));
     }
-    // Step 4: same-package / same-directory unique match
-    // (critical for HA-style monorepos: async_setup_entry in same integration folder)
-    if let Some(id) = find_same_package_unique(call_nodes, file_path, head, false) {
-        return Ok(Some(id));
-    }
-    // Step 5: global unique-or-drop
-    Ok(find_global_unique(call_nodes, head))
+        // Bare-name guesses are useful for Python package layouts, but weak in
+        // TypeScript where local values and JSX names are not reliably distinguished.
+        if !is_typescript_path(file_path) {
+            // Same-package fallback supports HA-style integration layouts.
+            match find_same_package_match(call_nodes, file_path, head, false) {
+                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
+                Some(None) => ambiguous = true,
+                None => {}
+            }
+            // A repository-wide unique name is the weakest fallback.
+            match find_global_match(call_nodes, head) {
+                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
+                Some(None) => ambiguous = true,
+                None => {}
+            }
+        }
+        Ok(CallResolution::Dropped {
+            ambiguous,
+            unknown_receiver: false,
+        })
+}
+
+fn is_typescript_path(file_path: &str) -> bool {
+        matches!(
+            Path::new(file_path).extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx")
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -565,12 +625,12 @@ fn find_in_parents(
 /// Find a unique symbol match inside the same directory (package) as the
 /// calling file. Handles HA-style monorepos where `async_setup_entry` exists
 /// in 1,000+ integrations but only one is in the caller's folder.
-fn find_same_package_unique(
+fn find_same_package_match(
     call_nodes: &CallNodeIndex,
     caller_file: &str,
     symbol_name: &str,
     exact_qualified: bool,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let (pkg_dir, _) = caller_file.rsplit_once('/')?;
     let index = if exact_qualified {
         &call_nodes.by_pkg_qname
@@ -580,7 +640,6 @@ fn find_same_package_unique(
     index
         .get(&(pkg_dir.to_string(), symbol_name.to_string()))
         .cloned()
-        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -589,12 +648,11 @@ fn find_same_package_unique(
 
 /// Last resort: if exactly one node with this name exists in the whole repo,
 /// resolve it. If 0 or 2+, return None (ambiguous or external).
-fn find_global_unique(call_nodes: &CallNodeIndex, symbol_name: &str) -> Option<String> {
+fn find_global_match(call_nodes: &CallNodeIndex, symbol_name: &str) -> Option<Option<String>> {
     call_nodes
         .global_by_name
         .get(symbol_name)
         .cloned()
-        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,21 +1073,62 @@ mod tests {
 
         let call_nodes = CallNodeIndex::load(&conn).unwrap();
         assert_eq!(
-            find_same_package_unique(&call_nodes, "pkg/caller.py", "setup", false),
-            Some("pkg/one.py::setup".to_string())
+            find_same_package_match(&call_nodes, "pkg/caller.py", "setup", false),
+            Some(Some("pkg/one.py::setup".to_string()))
         );
         assert_eq!(
-            find_same_package_unique(&call_nodes, "pkg/caller.py", "Widget.run", true),
-            Some("pkg/one.py::Widget.run".to_string())
+            find_same_package_match(&call_nodes, "pkg/caller.py", "Widget.run", true),
+            Some(Some("pkg/one.py::Widget.run".to_string()))
         );
         assert_eq!(
-            find_global_unique(&call_nodes, "setup"),
-            Some("pkg/one.py::setup".to_string())
+            find_global_match(&call_nodes, "setup"),
+            Some(Some("pkg/one.py::setup".to_string()))
         );
-        assert_eq!(find_global_unique(&call_nodes, "duplicate"), None);
+        assert_eq!(find_global_match(&call_nodes, "duplicate"), Some(None));
         assert_eq!(
-            find_same_package_unique(&call_nodes, "pkg/caller.py", "duplicate", false),
-            None
+            find_same_package_match(&call_nodes, "pkg/caller.py", "duplicate", false),
+            Some(None)
         );
+    }
+
+    #[test]
+    fn call_drops_report_reasons_and_typescript_skips_bare_fallbacks() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at) VALUES
+             ('pkg/caller.py', 'h1', 'python', 100, 0),
+             ('pkg/one.py', 'h2', 'python', 100, 0),
+             ('pkg/two.py', 'h3', 'python', 100, 0),
+             ('src/caller.ts', 'h4', 'typescript', 100, 0),
+             ('other/helper.ts', 'h5', 'typescript', 100, 0),
+             ('srcx/caller.tsx', 'h6', 'tsx', 100, 0),
+             ('src/local.ts', 'h7', 'typescript', 100, 0);
+             INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract) VALUES
+             ('pkg/caller.py::caller', 'func', 'caller', 'pkg.caller', 'pkg/caller.py', 1, 2, 0, 10, 'def caller():', ''),
+             ('pkg/one.py::duplicate', 'func', 'duplicate', 'pkg.one.duplicate', 'pkg/one.py', 1, 2, 0, 10, 'def duplicate():', ''),
+             ('pkg/two.py::duplicate', 'func', 'duplicate', 'pkg.two.duplicate', 'pkg/two.py', 1, 2, 0, 10, 'def duplicate():', ''),
+             ('pkg/one.py::foo', 'func', 'foo', 'pkg.one.foo', 'pkg/one.py', 3, 4, 0, 10, 'def foo():', ''),
+             ('src/caller.ts::run', 'func', 'run', 'src.caller.run', 'src/caller.ts', 1, 2, 0, 10, 'function run():', ''),
+             ('other/helper.ts::helper', 'func', 'helper', 'other.helper', 'other/helper.ts', 1, 2, 0, 10, 'function helper():', ''),
+             ('srcx/caller.tsx::run', 'func', 'run', 'srcx.caller.run', 'srcx/caller.tsx', 1, 2, 0, 10, 'function run():', ''),
+             ('src/local.ts::localOnly', 'func', 'localOnly', 'src.local.localOnly', 'src/local.ts', 1, 2, 0, 10, 'function localOnly():', '');
+             INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line, enclosing_class) VALUES
+             ('pkg/caller.py::caller', 'duplicate', 'calls', 'pkg/caller.py', 1, NULL),
+             ('pkg/caller.py::caller', 'obj.foo', 'calls', 'pkg/caller.py', 2, NULL),
+             ('pkg/caller.py::caller', 'self.assertEqual', 'calls', 'pkg/caller.py', 3, NULL),
+             ('pkg/caller.py::caller', 'self.assertCustom', 'calls', 'pkg/caller.py', 4, NULL),
+             ('src/caller.ts::run', 'helper', 'calls', 'src/caller.ts', 1, NULL),
+             ('srcx/caller.tsx::run', 'helper', 'calls', 'srcx/caller.tsx', 1, NULL),
+             ('src/caller.ts::run', 'localOnly', 'calls', 'src/caller.ts', 2, NULL);",
+        )
+        .unwrap();
+
+        let stats = resolve_edges(&conn).unwrap();
+        assert_eq!(stats.resolved_calls, 0);
+        assert_eq!(stats.dropped_external_or_ambiguous, 6);
+        assert_eq!(stats.dropped_ambiguous, 1);
+        assert_eq!(stats.dropped_unknown_receiver, 2);
+        assert_eq!(stats.external_skipped, 1);
     }
 }

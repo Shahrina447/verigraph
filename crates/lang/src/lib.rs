@@ -237,10 +237,64 @@ pub mod external {
         // Common HA / async patterns that resolve trivially as external
         "timedelta","datetime","date","time","asyncio","aiohttp","voluptuous",
     ];
+    const PYTHON_TEST_ASSERTIONS: &[&str] = &[
+        "assertAlmostEqual",
+        "assertAlmostEquals",
+        "assertCountEqual",
+        "assertDictEqual",
+        "assertEqual",
+        "assertEquals",
+        "assertFalse",
+        "assertGreater",
+        "assertGreaterEqual",
+        "assertIn",
+        "assertIs",
+        "assertIsInstance",
+        "assertIsNone",
+        "assertLess",
+        "assertLessEqual",
+        "assertListEqual",
+        "assertLogs",
+        "assertMultiLineEqual",
+        "assertNotAlmostEqual",
+        "assertNotEqual",
+        "assertNotIn",
+        "assertIsNot",
+        "assertNotIsInstance",
+        "assertIsNotNone",
+        "assertNoLogs",
+        "assertRaises",
+        "assertRaisesMessage",
+        "assertRaisesRegex",
+        "assertRaisesRegexp",
+        "assertRegex",
+        "assertNotRegex",
+        "assertSequenceEqual",
+        "assertSetEqual",
+        "assertTrue",
+        "assertTupleEqual",
+        "assertWarns",
+        "assertWarnsRegex",
+        "assertContains",
+        "assertNotContains",
+    ];
 
     /// True when `name` is a Python built-in function/type (bare, no dot).
     pub fn is_python_builtin(name: &str) -> bool {
         PYTHON_BUILTINS.contains(&name)
+    }
+
+    /// True for common unittest/Django TestCase assertions on `self`.
+    pub fn is_python_test_assertion(raw_symbol: &str) -> bool {
+        let Some((receiver, method)) = raw_symbol.split_once('.') else {
+            return false;
+        };
+        let method = method
+            .split(['.', ':', '/', ' '])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches("()");
+        receiver == "self" && PYTHON_TEST_ASSERTIONS.contains(&method)
     }
 
     /// First path segment of a specifier (`a/b`, `a.b.c`, `a::b` alike).

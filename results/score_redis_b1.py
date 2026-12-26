@@ -13,12 +13,19 @@ This gives a meaningful precision/recall:
 
 Usage: cd ~/verigraph && python3 results/score_redis_b1.py
 """
-import json, sqlite3
+import argparse
+import json
+import sqlite3
 from pathlib import Path
-from collections import defaultdict
 
-TS_DB   = Path("redis.db")       # pure tree-sitter
-SCIP_DB = Path("redis_scip.db")  # tree-sitter + SCIP fallback
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--ts-db", type=Path, default=Path("redis.db"), help="Tree-sitter-only database")
+parser.add_argument("--scip-db", type=Path, default=Path("redis_scip.db"), help="SCIP-enriched database")
+parser.add_argument("--out", type=Path, default=Path("results/b1_redis.json"))
+args = parser.parse_args()
+
+TS_DB = args.ts_db
+SCIP_DB = args.scip_db
 
 def load_calls(db_path: Path, src_filter: str = "src/%.c") -> set:
     """Load (src_qname, dst_qname) call pairs from src/*.c files."""
@@ -122,6 +129,6 @@ result = {
     "recall": round(rec, 1),
     "f1": round(f1, 1),
 }
-Path("results").mkdir(exist_ok=True)
-Path("results/b1_redis.json").write_text(json.dumps(result, indent=2))
-print(f"\nSaved to results/b1_redis.json")
+args.out.parent.mkdir(parents=True, exist_ok=True)
+args.out.write_text(json.dumps(result, indent=2))
+print(f"\nSaved to {args.out}")

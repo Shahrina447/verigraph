@@ -1,0 +1,28 @@
+[verigraph-index] parse 0.07s | flush 0.03s | total 0.09s (65 changed files)
+[verigraph-index] indexed 65 files in 0.10s
+Done! Indexed: 65 | Skipped: 12 | Removed: 0 -> results/requests_v3.db
+[verigraph-index] resolved edges in 0.09s
+Resolved calls: 1097 | Resolved imports: 105 | Resolved inherits: 40 | Dropped: 839 | External/builtin skipped: 965 (builtins: 445, ambiguous: 0)
+	Command being timed: "./target/release/verigraph index /home/shahrina-khan/codegraph-bench/repos/requests --db results/requests_v3.db"
+	User time (seconds): 0.16
+	System time (seconds): 0.01
+	Percent of CPU this job got: 79%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.23
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 19336
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 2714
+	Voluntary context switches: 185
+	Involuntary context switches: 28
+	Swaps: 0
+	File system inputs: 2344
+	File system outputs: 12152
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

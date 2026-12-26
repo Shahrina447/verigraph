@@ -1,0 +1,46 @@
+[verigraph-index] parse 5.12s | flush 5.26s | total 10.39s (29221 changed files)
+[verigraph-index] indexed 29221 files in 11.43s
+Done! Indexed: 29221 | Skipped: 30 | Removed: 0 -> results/home-assistant_v3.db
+[resolver] processed 50000/943311 calls
+[resolver] processed 100000/943311 calls
+[resolver] processed 150000/943311 calls
+[resolver] processed 200000/943311 calls
+[resolver] processed 250000/943311 calls
+[resolver] processed 300000/943311 calls
+[resolver] processed 350000/943311 calls
+[resolver] processed 400000/943311 calls
+[resolver] processed 450000/943311 calls
+[resolver] processed 500000/943311 calls
+[resolver] processed 550000/943311 calls
+[resolver] processed 600000/943311 calls
+[resolver] processed 650000/943311 calls
+[resolver] processed 700000/943311 calls
+[resolver] processed 750000/943311 calls
+[resolver] processed 800000/943311 calls
+[resolver] processed 850000/943311 calls
+[resolver] processed 900000/943311 calls
+[verigraph-index] resolved edges in 33.55s
+Resolved calls: 259411 | Resolved imports: 108789 | Resolved inherits: 14745 | Dropped: 483314 | External/builtin skipped: 264710 (builtins: 140537, ambiguous: 0)
+	Command being timed: "./target/release/verigraph index /home/shahrina-khan/codegraph-bench/repos/home-assistant --db results/home-assistant_v3.db"
+	User time (seconds): 67.96
+	System time (seconds): 5.28
+	Percent of CPU this job got: 162%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:45.12
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 1052076
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 272763
+	Voluntary context switches: 31837
+	Involuntary context switches: 15136
+	Swaps: 0
+	File system inputs: 531248
+	File system outputs: 5037688
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

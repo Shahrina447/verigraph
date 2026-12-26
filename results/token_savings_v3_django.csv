@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+django/test/testcases.py::SimpleTestCase.assertRaisesMessage,1963,390,2167658,1199,99.9,86,2653
+django/urls/base.py::reverse,948,67,491350,1199,99.8,20,1106
+django/test/testcases.py::SimpleTestCase.assertContains,523,40,436590,1200,99.7,44,607
+django/test/testcases.py::TransactionTestCase.assertNumQueries,499,83,869774,1200,99.9,90,561
+django/test/testcases.py::TransactionTestCase.assertQuerySetEqual,452,78,715091,1198,99.8,85,542
+django/core/management/__init__.py::call_command,449,32,184336,1199,99.3,10,580
+django/test/testcases.py::skipUnlessDBFeature,274,100,1006071,1200,99.9,83,894
+django/test/testcases.py::SimpleTestCase.assertHTMLEqual,267,42,265273,1200,99.5,66,360
+django/test/testcases.py::SimpleTestCase.settings,253,67,659834,1198,99.8,42,980
+django/utils/safestring.py::mark_safe,245,70,217580,1198,99.4,14,453

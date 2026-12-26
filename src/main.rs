@@ -53,7 +53,7 @@ enum Commands {
         /// Optional SCIP index file (.scip) for Tier 2 fallback resolution on startup
         #[arg(long)]
         scip: Option<PathBuf>,
-        /// Watch --repo for .py, .ts, and .tsx changes and incrementally re-index
+        /// Watch supported source and manifest files and re-index changes
         #[arg(long)]
         watch: bool,
     },
@@ -148,7 +148,11 @@ struct BenchEdge {
     source_tier: String,
 }
 
-fn write_mcp_config(path: &Path, collection_key: &str, server_entry: serde_json::Value) -> Result<()> {
+fn write_mcp_config(
+    path: &Path,
+    collection_key: &str,
+    server_entry: serde_json::Value,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -192,9 +196,10 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
         }
     };
     if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
 
     println!(
         "Indexing {} -> {} ...",
@@ -208,8 +213,8 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     resolver::resolve_edges_with_repo(&conn, Some(&repo_abs))?;
     slicer::schema::refresh_call_counts(&conn)?;
     println!(
-        "Done! Indexed: {} | Skipped: {}",
-        stats.indexed, stats.skipped
+        "Done! Indexed: {} | Skipped: {} | Removed: {}",
+        stats.indexed, stats.skipped, stats.removed
     );
 
     let exe_path = std::env::current_exe()?;
@@ -266,9 +271,10 @@ fn main() -> Result<()> {
         Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
         Commands::Index { repo, db, scip } => {
             if let Some(parent) = db.parent()
-                && !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
 
             let conn = Connection::open(&db)?;
             indexer::init_schema(&conn)?;
@@ -283,16 +289,17 @@ fn main() -> Result<()> {
                 index_started.elapsed().as_secs_f32()
             );
             println!(
-                "Done! Indexed: {} | Skipped: {} -> {}",
+                "Done! Indexed: {} | Skipped: {} | Removed: {} -> {}",
                 stats.indexed,
                 stats.skipped,
+                stats.removed,
                 db.display()
             );
 
             // Pass 1b: Scope-strict edge resolution (no global name guessing).
             // Skipped entirely when nothing changed — resolving an unchanged
             // graph is pure wasted work (measured ~4s on django-scale DBs).
-            if stats.indexed == 0 {
+            if !stats.needs_resolution {
                 println!("No changed files; skipped edge resolution");
             } else {
                 let resolve_started = std::time::Instant::now();
@@ -302,7 +309,7 @@ fn main() -> Result<()> {
                     resolve_started.elapsed().as_secs_f32()
                 );
                 println!(
-                    "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {} | External/builtin skipped: {} (builtins: {}, ambiguous: {})",
+                    "Resolved calls: {} | Resolved imports: {} | Resolved inherits: {} | Dropped: {} | External/builtin skipped: {} (builtins: {}, ambiguous: {}, unknown receiver: {})",
                     r_stats.resolved_calls,
                     r_stats.resolved_imports,
                     r_stats.resolved_inherits,
@@ -310,6 +317,7 @@ fn main() -> Result<()> {
                     r_stats.external_skipped,
                     r_stats.dropped_builtin,
                     r_stats.dropped_ambiguous,
+                    r_stats.dropped_unknown_receiver,
                 );
             }
 
@@ -355,9 +363,10 @@ fn main() -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             if let Some(parent) = out.parent()
-                && !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
 
             let json = serde_json::to_string_pretty(&edges)?;
             fs::write(&out, json)?;
@@ -365,15 +374,15 @@ fn main() -> Result<()> {
         }
         Commands::Stats { db } => {
             let conn = Connection::open(&db)?;
+            indexer::migrate_db(&conn)?;
             let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
             let nodes: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
             let edges: i64 = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
             let imports: i64 = conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
             let unresolved: i64 =
                 conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
-            let asset_refs: i64 = conn
-                .query_row("SELECT COUNT(*) FROM asset_refs", [], |r| r.get(0))
-                .unwrap_or(0);
+            let asset_refs: i64 =
+                conn.query_row("SELECT COUNT(*) FROM asset_refs", [], |r| r.get(0))?;
 
             println!("Database: {}", db.display());
             println!("  files      : {files}");
@@ -402,7 +411,12 @@ fn main() -> Result<()> {
                 println!("    {kind:<16}: {count}");
             }
         }
-        Commands::Serve { db, repo, scip, watch } => {
+        Commands::Serve {
+            db,
+            repo,
+            scip,
+            watch,
+        } => {
             // Older databases may predate edges.is_semantic / asset_refs; the
             // slice and trace tools query those columns, so migrate first.
             {
@@ -467,12 +481,9 @@ fn main() -> Result<()> {
                 "fastembed" => {
                     #[cfg(feature = "fastembed")]
                     {
-                        let count = mcp::hybrid::build_embeddings_fastembed(
-                            &conn,
-                            batch,
-                            !include_tests,
-                        )
-                        .map_err(|error| anyhow::anyhow!(error))?;
+                        let count =
+                            mcp::hybrid::build_embeddings_fastembed(&conn, batch, !include_tests)
+                                .map_err(|error| anyhow::anyhow!(error))?;
                         println!("Embedded {count} nodes into {}", db.display());
                     }
                     #[cfg(not(feature = "fastembed"))]
@@ -485,13 +496,9 @@ fn main() -> Result<()> {
                 "ollama" => {
                     #[cfg(feature = "embeddings")]
                     {
-                        let count = mcp::hybrid::build_embeddings(
-                            &conn,
-                            Some(&endpoint),
-                            &model,
-                            batch,
-                        )
-                        .map_err(|error| anyhow::anyhow!(error))?;
+                        let count =
+                            mcp::hybrid::build_embeddings(&conn, Some(&endpoint), &model, batch)
+                                .map_err(|error| anyhow::anyhow!(error))?;
                         println!("Embedded {count} nodes into {}", db.display());
                     }
                     #[cfg(not(feature = "embeddings"))]

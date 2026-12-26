@@ -26,6 +26,8 @@ use xxhash_rust::xxh3::xxh3_64;
 pub struct IndexStats {
     pub indexed: usize,
     pub skipped: usize,
+    pub removed: usize,
+    pub needs_resolution: bool,
     pub skipped_binary: usize,
     pub skipped_too_large: usize,
     pub skipped_unsupported: usize,
@@ -194,31 +196,23 @@ pub(crate) fn remove_indexed_file_rows(conn: &Connection, rel_path: &str) -> Res
     Ok(())
 }
 
-pub(crate) fn remove_stale_files(conn: &Connection, candidates: &[String]) -> Result<()> {
+pub(crate) fn remove_stale_files(conn: &Connection, candidates: &[String]) -> Result<usize> {
     let candidates: std::collections::HashSet<&str> =
         candidates.iter().map(String::as_str).collect();
-    let indexed_paths = {
-        let mut stmt = conn.prepare("SELECT file_path FROM files")?;
+    let stale_paths = {
+        let mut stmt =
+            conn.prepare("SELECT file_path FROM files UNION SELECT file_path FROM skipped_files")?;
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for path in indexed_paths {
+    let mut removed = 0;
+    for path in stale_paths {
         if !candidates.contains(path.as_str()) {
             remove_indexed_file_rows(conn, &path)?;
+            removed += 1;
         }
     }
-
-    let skipped_paths = {
-        let mut stmt = conn.prepare("SELECT file_path FROM skipped_files")?;
-        stmt.query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for path in skipped_paths {
-        if !candidates.contains(path.as_str()) {
-            remove_indexed_file_rows(conn, &path)?;
-        }
-    }
-    Ok(())
+    Ok(removed)
 }
 
 /// Index or re-index a single file. Returns true when the file was (re-)
@@ -387,13 +381,41 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
     // Single-file (and empty) repositories keep the cheap serial path; the
     // watcher's per-file reindex calls index_file directly.
     if candidates.len() <= 1 {
-        let mut stats = IndexStats { indexed: 0, skipped: 0, skipped_binary: 0, skipped_too_large: 0, skipped_unsupported: 0, has_parse_errors: 0 };
+        let existing_paths = {
+            let mut stmt = conn.prepare("SELECT file_path FROM files")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+        };
+        let mut stats = IndexStats {
+            indexed: 0,
+            skipped: 0,
+            removed: 0,
+            needs_resolution: false,
+            skipped_binary: 0,
+            skipped_too_large: 0,
+            skipped_unsupported: 0,
+            has_parse_errors: 0,
+        };
         let tx = conn.unchecked_transaction()?;
-        remove_stale_files(&tx, &candidates)?;
+        stats.removed = remove_stale_files(&tx, &candidates)?;
+        stats.needs_resolution = stats.removed > 0;
         for rel_path in &candidates {
             match index_file_inner(&tx, repo_root, rel_path, now)? {
-                true => stats.indexed += 1,
-                false => stats.skipped += 1,
+                true => {
+                    stats.indexed += 1;
+                    stats.needs_resolution = true;
+                }
+                false => {
+                    stats.skipped += 1;
+                    if existing_paths.contains(rel_path) {
+                        let still_indexed: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM files WHERE file_path = ?1)",
+                            params![rel_path],
+                            |row| row.get(0),
+                        )?;
+                        stats.needs_resolution |= !still_indexed;
+                    }
+                }
             }
         }
         stats.has_parse_errors = tx.query_row(
@@ -779,6 +801,7 @@ render(<Card title=\"x\" />);
         let rerun = index_repository(&conn, &root).unwrap();
         assert_eq!(rerun.indexed, 0);
         assert_eq!(rerun.skipped, 5);
+        assert!(!rerun.needs_resolution);
         let fts_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM kb_fts", [], |row| row.get(0))
             .unwrap();
@@ -809,6 +832,8 @@ render(<Card title=\"x\" />);
         let rerun = index_repository(&conn, &root).unwrap();
         assert_eq!(rerun.indexed, 0);
         assert_eq!(rerun.skipped, 5);
+        assert_eq!(rerun.removed, 1);
+        assert!(rerun.needs_resolution);
         assert_eq!(rerun.skipped_binary, 1);
         assert_eq!(rerun.skipped_too_large, 1);
 
@@ -854,6 +879,45 @@ render(<Card title=\"x\" />);
             0
         );
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_repository_reports_deleted_files() {
+        let root = local_test_root("empty-after-delete");
+        fs::write(root.join("gone.py"), b"def gone():\n    return 1\n").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        assert_eq!(index_repository(&conn, &root).unwrap().indexed, 1);
+
+        fs::remove_file(root.join("gone.py")).unwrap();
+        let stats = index_repository(&conn, &root).unwrap();
+
+        assert_eq!((stats.indexed, stats.skipped, stats.removed), (0, 0, 1));
+        assert!(stats.needs_resolution);
+        let nodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(nodes, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn serial_index_reports_graph_changes_when_a_file_becomes_skipped() {
+        let root = local_test_root("serial-skip-transition");
+        fs::write(root.join("change.py"), b"def before():\n    return 1\n").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        assert!(index_repository(&conn, &root).unwrap().needs_resolution);
+
+        fs::write(root.join("change.py"), b"\0binary").unwrap();
+        let changed = index_repository(&conn, &root).unwrap();
+        assert_eq!((changed.indexed, changed.skipped, changed.removed), (0, 1, 0));
+        assert!(changed.needs_resolution);
+
+        let unchanged = index_repository(&conn, &root).unwrap();
+        assert_eq!(unchanged.skipped, 1);
+        assert!(!unchanged.needs_resolution);
         fs::remove_dir_all(&root).unwrap();
     }
 

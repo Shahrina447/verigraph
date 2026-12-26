@@ -8,40 +8,58 @@ Usage (from ~/verigraph):
     python3 results/token_savings.py
 """
 import csv
+import argparse
 import json
-import os
 import sqlite3
 import subprocess
 from pathlib import Path
 
-REPO = Path("../requests")
-DB   = Path("../requests/.verigraph/requests.db")
-BUDGET = 1200
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--repo", type=Path, default=Path("../requests"))
+parser.add_argument("--db", type=Path, default=Path("../requests/.verigraph/requests.db"))
+parser.add_argument("--binary", type=Path, default=Path("target/release/verigraph"))
+parser.add_argument("--out", type=Path, default=Path("results/token_savings.csv"))
+parser.add_argument("--path-like", default="src/%", help="SQL LIKE filter for source paths; use %% for all")
+parser.add_argument("--exclude-like", action="append", default=[], help="Exclude file paths matching this SQL LIKE pattern")
+parser.add_argument("--limit", type=int, default=10)
+parser.add_argument("--budget", type=int, default=1200)
+parser.add_argument("--hops", type=int, default=2)
+args = parser.parse_args()
 
 def est_tokens(text: str) -> int:
     return (len(text) + 3) // 4 if text else 0
 
-conn = sqlite3.connect(DB)
+conn = sqlite3.connect(args.db)
 
-# Top 10 most-connected func nodes in src/ (kind = 'func' in verigraph schema)
+# Top most-connected function nodes for the selected source paths.
+path_filters = ["n.file_path LIKE ?"]
+path_params = [args.path_like]
+for pattern in args.exclude_like:
+    path_filters.append("n.file_path NOT LIKE ?")
+    path_params.append(pattern)
 targets = conn.execute("""
     SELECT n.id, n.file_path, COUNT(e.src_id) AS deg
     FROM nodes n
     JOIN edges e ON (e.src_id = n.id OR e.dst_id = n.id)
     WHERE n.kind = 'func'
-      AND n.file_path LIKE 'src/%'
+      AND """ + " AND ".join(path_filters) + """
     GROUP BY n.id
     ORDER BY deg DESC
-    LIMIT 10
-""").fetchall()
+    LIMIT ?
+""", (*path_params, args.limit)).fetchall()
 
 if not targets:
-    print("No func nodes found — make sure requests.db is indexed.")
+    print(f"No function nodes found in {args.db} for {args.path_like!r}.")
     raise SystemExit(1)
 
 rows = []
 for node_id, rel_path, deg in targets:
     # 1. Naive: target file + all unique 1-hop neighbor files
+    neighbor_filters = ["n2.file_path LIKE ?"]
+    neighbor_params = [args.path_like]
+    for pattern in args.exclude_like:
+        neighbor_filters.append("n2.file_path NOT LIKE ?")
+        neighbor_params.append(pattern)
     neighbor_files = {rel_path}
     for (nf,) in conn.execute("""
         SELECT DISTINCT n2.file_path
@@ -50,23 +68,22 @@ for node_id, rel_path, deg in targets:
             (e.src_id = ? AND n2.id = e.dst_id) OR
             (e.dst_id = ? AND n2.id = e.src_id)
         )
-        WHERE n2.file_path LIKE 'src/%'
-    """, (node_id, node_id)):
+        WHERE """ + " AND ".join(neighbor_filters), (node_id, node_id, *neighbor_params)):
         neighbor_files.add(nf)
 
     naive_tokens = sum(
-        est_tokens((REPO / f).read_text(errors="ignore"))
-        for f in neighbor_files if (REPO / f).exists()
+        est_tokens((args.repo / f).read_text(errors="ignore"))
+        for f in neighbor_files if (args.repo / f).exists()
     )
 
     # 2. Verigraph slice
     out = subprocess.check_output([
-        "cargo", "run", "--quiet", "--bin", "verigraph", "--",
+        str(args.binary),
         "slice", node_id,
-        "--repo", str(REPO),
-        "--db", str(DB),
-        "--budget", str(BUDGET),
-        "--hops", "2",
+        "--repo", str(args.repo),
+        "--db", str(args.db),
+        "--budget", str(args.budget),
+        "--hops", str(args.hops),
         "--json",
     ], text=True)
     data = json.loads(out)
@@ -85,8 +102,8 @@ for node_id, rel_path, deg in targets:
     })
     print(f"{node_id:60s} | naive={naive_tokens:6d} | slice={slice_tokens:4d} | saved={reduction:5.1f}%")
 
-os.makedirs("results", exist_ok=True)
-out_path = Path("results/token_savings.csv")
+args.out.parent.mkdir(parents=True, exist_ok=True)
+out_path = args.out
 with open(out_path, "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=rows[0].keys())
     w.writeheader()

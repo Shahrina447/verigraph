@@ -1,0 +1,32 @@
+[verigraph-index] parse 0.78s | flush 0.91s | total 1.69s (4325 changed files)
+[verigraph-index] indexed 4325 files in 1.89s
+Done! Indexed: 4325 | Skipped: 17 | Removed: 0 -> results/django_v3.db
+[resolver] processed 50000/209659 calls
+[resolver] processed 100000/209659 calls
+[resolver] processed 150000/209659 calls
+[resolver] processed 200000/209659 calls
+[verigraph-index] resolved edges in 7.98s
+Resolved calls: 62080 | Resolved imports: 8770 | Resolved inherits: 5917 | Dropped: 123646 | External/builtin skipped: 30549 (builtins: 22028, ambiguous: 0)
+	Command being timed: "./target/release/verigraph index /home/shahrina-khan/codegraph-bench/repos/django --db results/django_v3.db"
+	User time (seconds): 12.99
+	System time (seconds): 0.74
+	Percent of CPU this job got: 138%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:09.92
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 308984
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 77967
+	Voluntary context switches: 4086
+	Involuntary context switches: 2849
+	Swaps: 0
+	File system inputs: 75464
+	File system outputs: 727872
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

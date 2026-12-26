@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+src/sds.c::sdsfree,443,54,1583915,1200,99.9,17,2166
+src/zmalloc.c::zfree,403,80,1904754,1200,99.9,35,2295
+src/zmalloc.c::zmalloc,296,77,1871677,1200,99.9,26,1814
+src/sds.c::sdsempty,208,38,1191822,1199,99.9,23,1248
+src/sds.c::sdsnew,189,29,1132858,1200,99.9,24,1011
+src/adlist.c::listNext,183,27,1110707,1200,99.9,19,896
+src/networking.c::addReplyError,183,38,1330636,1200,99.9,24,1115
+src/adlist.c::listRewind,182,27,1110707,1200,99.9,18,894
+src/object.c::decrRefCount,180,41,1355385,1200,99.9,18,1557
+src/dict.c::dictNext,149,26,1184286,1200,99.9,10,873

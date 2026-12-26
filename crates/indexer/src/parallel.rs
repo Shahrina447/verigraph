@@ -70,6 +70,10 @@ pub(crate) fn index_parallel(
     let skipped_binary = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::Binary)).count();
     let skipped_too_large = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::TooLarge)).count();
     let skipped_unsupported = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::UnsupportedExt)).count();
+ let newly_skipped_indexed_files = candidates
+        .iter()
+        .zip(&parsed_files)
+        .any(|(path, file)| file.skip_reason.is_some() && existing_hashes.contains_key(path));
     let parse_elapsed = parse_started.elapsed();
 
     // ── Flush phase: single writer ────────────────────────────────────────
@@ -92,7 +96,7 @@ pub(crate) fn index_parallel(
             .collect();
 
         let tx = conn.unchecked_transaction()?;
-        remove_stale_files(&tx, &candidates)?;
+        let removed = remove_stale_files(&tx, &candidates)?;
         for (rel_path, file) in candidates.iter().zip(&parsed_files) {
             if let Some(reason) = file.skip_reason {
                 remove_indexed_file_rows(&tx, rel_path)?;
@@ -135,6 +139,8 @@ pub(crate) fn index_parallel(
         Ok(IndexStats {
             indexed,
             skipped,
+            removed,
+            needs_resolution: indexed > 0 || removed > 0 || newly_skipped_indexed_files,
             skipped_binary,
             skipped_too_large,
             skipped_unsupported,

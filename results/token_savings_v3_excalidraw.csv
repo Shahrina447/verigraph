@@ -1,0 +1,11 @@
+node_id,degree,neighbor_files,naive_tokens,slice_tokens,reduction_pct,nodes_packed,nodes_omitted
+packages/excalidraw/i18n.ts::t,298,107,318842,1199,99.6,78,1425
+packages/math/src/point.ts::pointFrom,277,58,416222,1200,99.7,61,1561
+packages/common/src/utils.ts::arrayToMap,161,46,338283,1200,99.6,30,1026
+packages/element/src/typeChecks.ts::isTextElement,132,40,323547,1200,99.6,44,913
+packages/element/src/typeChecks.ts::isArrowElement,103,33,321209,1199,99.6,39,805
+packages/element/src/typeChecks.ts::isFrameLikeElement,100,32,245492,1200,99.5,52,602
+packages/element/src/mutateElement.ts::newElementWith,94,29,228169,1200,99.5,40,678
+packages/element/src/typeChecks.ts::isElbowArrow,90,24,260812,1200,99.5,62,868
+packages/math/src/point.ts::pointRotateRads,90,29,199390,1200,99.4,48,595
+packages/element/src/textElement.ts::getBoundTextElement,86,35,305678,1200,99.6,45,764
