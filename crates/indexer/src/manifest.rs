@@ -55,8 +55,8 @@ fn entrypoint(parsed: &mut ParsedFile, key: &str, detail: Option<String>) {
 // ---------------------------------------------------------------------------
 
 fn parse_cargo_toml(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(source).unwrap_or("");
-    let value: toml::Value = toml::from_str(text).unwrap_or(toml::Value::Table(Default::default()));
+    let text = std::str::from_utf8(source)?;
+    let value: toml::Value = toml::from_str(text)?;
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         let Some(table) = value.get(section).and_then(|v| v.as_table()) else {
             continue;
@@ -82,8 +82,8 @@ fn parse_cargo_toml(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn parse_pyproject_toml(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(source).unwrap_or("");
-    let value: toml::Value = toml::from_str(text).unwrap_or(toml::Value::Table(Default::default()));
+    let text = std::str::from_utf8(source)?;
+    let value: toml::Value = toml::from_str(text)?;
 
     if let Some(deps) = value
         .get("project")
@@ -217,8 +217,7 @@ fn extract_egg_name(spec: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn parse_package_json(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
-    let value: serde_json::Value =
-        serde_json::from_slice(source).unwrap_or(serde_json::Value::Null);
+    let value: serde_json::Value = serde_json::from_slice(source)?;
     for section in ["dependencies", "devDependencies", "peerDependencies"] {
         let Some(table) = value.get(section).and_then(|v| v.as_object()) else {
             continue;
@@ -330,5 +329,13 @@ mod tests {
             && key == "express" && detail.as_deref() == Some("^4.18.2")));
         assert!(rows.iter().any(|(kind, key, detail)| kind == "entrypoint"
             && key == "start" && detail.as_deref() == Some("node dist/index.js")));
+    }
+
+    #[test]
+    fn audit_malformed_manifest_data_is_returned_as_an_error() {
+        assert!(parse_manifest("Cargo.toml", b"[dependencies\nserde = \"1\"").is_err());
+        assert!(parse_manifest("pyproject.toml", b"[project\nname = \"demo\"").is_err());
+        assert!(parse_manifest("package.json", b"{\"dependencies\":").is_err());
+        assert!(parse_manifest("package.json", &[0xff]).is_err());
     }
 }

@@ -47,6 +47,10 @@ pub const EDGE_INSERT_NO_META: &str = "INSERT OR IGNORE INTO edges
     (src_id, dst_id, kind, confidence, source_tier, is_semantic)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
+pub const CALL_SITE_INSERT: &str = "INSERT OR IGNORE INTO edge_call_sites
+    (src_id, dst_id, kind, call_line, call_expr)
+     VALUES (?1, ?2, ?3, ?4, COALESCE(?5, ''))";
+
 pub const IMPORT_RESOLVE_UPDATE: &str =
     "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2";
 

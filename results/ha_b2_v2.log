@@ -1,0 +1,28 @@
+[verigraph-index] parse 4.52s | flush 5.34s | total 9.86s (21357 changed files)
+[verigraph-index] indexed 21357 files in 10.84s
+Done! Indexed: 21357 | Skipped: 7894 -> home-assistant-v2.db
+[verigraph-index] resolved edges in 34.58s
+Resolved calls: 199915 | Resolved imports: 108789 | Resolved inherits: 14745 | Dropped: 542810 | External/builtin skipped: 264710 (builtins: 140537, ambiguous: 0)
+	Command being timed: "./target/release/verigraph index /home/shahrina-khan/codegraph-bench/repos/home-assistant --db home-assistant-v2.db"
+	User time (seconds): 68.93
+	System time (seconds): 4.20
+	Percent of CPU this job got: 160%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:45.58
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 782004
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 203444
+	Voluntary context switches: 2620
+	Involuntary context switches: 10571
+	Swaps: 0
+	File system inputs: 48
+	File system outputs: 4060264
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

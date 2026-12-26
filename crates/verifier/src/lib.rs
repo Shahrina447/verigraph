@@ -145,9 +145,12 @@ pub fn verify_python_file(
         }
     }
 
-    let passed = syntax_errors.is_empty()
-        && broken_callers.is_empty()
-        && signature_changes.is_empty();
+    let passed = verification_passed(
+        &syntax_errors,
+        &removed_symbols,
+        &broken_callers,
+        &signature_changes,
+    );
 
     Ok(VerificationReport {
         file_path: rel_path.to_string(),
@@ -230,4 +233,26 @@ fn collect_definitions(
 fn first_line(node: Node<'_>, src: &[u8]) -> String {
     node.utf8_text(src).unwrap_or("").lines().next()
         .unwrap_or("").trim().to_string()
+}
+
+fn verification_passed(
+    syntax_errors: &[SyntaxIssue],
+    removed_symbols: &[String],
+    broken_callers: &[BrokenCaller],
+    signature_changes: &[SignatureChange],
+) -> bool {
+    syntax_errors.is_empty()
+        && removed_symbols.is_empty()
+        && broken_callers.is_empty()
+        && signature_changes.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_symbol_without_known_caller_fails_verification() {
+        assert!(!verification_passed(&[], &["module.old_fn".to_string()], &[], &[]));
+    }
 }

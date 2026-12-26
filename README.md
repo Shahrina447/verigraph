@@ -79,7 +79,7 @@ To index and serve manually:
 | `export-bench [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
 | `embeddings [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings. This command is only available in builds with `fastembed` or `embeddings`. |
 
-Database defaults are command-specific; pass `--db` consistently to avoid reading or writing a different database by accident. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
+Commands with an optional `--db` default to `verigraph.db`. `init` is the exception: it creates `.verigraph/<repository-name>.db` inside the selected repository unless `--db` is supplied. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
 
 ## MCP tools
 
@@ -167,6 +167,17 @@ cargo test --workspace
 
 The repository's evaluation scripts and recorded outputs are under `results/`. Benchmark numbers depend on the repository snapshot, machine, enabled features, and database state; regenerate them before treating old result files as current performance claims. This README does not publish fixed indexing or retrieval scores.
 
+`results/score_b1.py` writes a `.metadata.json` sidecar for every B1 score. It records prediction/truth checksums, scoring metrics, platform/Python, and the Verigraph source revision. Supply `--repo`, `--db`, `--binary`, and `--features` to record the input repository revision, database checksum, executable checksum, and build features:
+
+```sh
+python3 results/score_b1.py results/requests.edges.jsonl \
+  ../codegraph-bench-src/truth/requests/edges.jsonl \
+  --repo ../codegraph-bench/repos/requests \
+  --db requests.db \
+  --binary target/release/verigraph \
+  --features default
+```
+
 ## Limitations to keep in mind
 
 - Static analysis cannot reliably resolve all dynamic, reflective, generated, or runtime-dependent behavior.
@@ -176,6 +187,6 @@ The repository's evaluation scripts and recorded outputs are under `results/`. B
 - No HTTP API or working browser graph application is currently implemented; the `ui/` directory is a prototype.
 - Dead-code and hotspot output depends on graph completeness and should guide investigation rather than be treated as authoritative.
 
-## License status
+## License
 
-The previous README claimed Apache-2.0, but this checkout has no `LICENSE` file. Confirm the intended license and add its license text before publishing a release.
+Verigraph is licensed under Apache-2.0. See [LICENSE](./LICENSE).

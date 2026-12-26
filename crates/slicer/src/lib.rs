@@ -144,14 +144,20 @@ pub fn slice_multi(
     // semantic neighbor packing never consumes tokens the config block needs.
     // This guarantees total used_tokens <= budget_tokens regardless of what
     // the config section appends.
-    let semantic_budget = if include_configs {
-        budget_tokens.saturating_sub(lang::tuning::CONFIG_SUB_BUDGET_TOKENS)
+    let config_budget = if include_configs {
+        lang::tuning::CONFIG_SUB_BUDGET_TOKENS.min(budget_tokens)
     } else {
-        budget_tokens
+        0
     };
+    let semantic_budget = budget_tokens.saturating_sub(config_budget);
 
     for (raw, hop, direction) in candidates {
-        let remaining = semantic_budget.saturating_sub(used_tokens);
+        let packing_budget = if hop == 0 {
+            budget_tokens
+        } else {
+            semantic_budget
+        };
+        let remaining = packing_budget.saturating_sub(used_tokens);
 
         // Choose zoom level based on hop distance & remaining budget
         let (zoom, content) = if hop == 0 {
@@ -161,10 +167,20 @@ pub fn slice_multi(
                 if estimate_tokens(&src) <= remaining {
                     (ZoomLevel::L2, src)
                 } else {
-                    (ZoomLevel::L1, format_l1(&raw))
+                    let l1 = format_l1(&raw);
+                    if estimate_tokens(&l1) <= remaining {
+                        (ZoomLevel::L1, l1)
+                    } else {
+                        (ZoomLevel::L0, raw.sig.clone())
+                    }
                 }
             } else {
-                (ZoomLevel::L1, format_l1(&raw))
+                let l1 = format_l1(&raw);
+                if estimate_tokens(&l1) <= remaining {
+                    (ZoomLevel::L1, l1)
+                } else {
+                    (ZoomLevel::L0, raw.sig.clone())
+                }
             }
         } else if hop == 1 {
             let l1 = format_l1(&raw);
@@ -178,8 +194,10 @@ pub fn slice_multi(
         };
 
         let tokens = estimate_tokens(&content);
-        if hop > 0 && used_tokens + tokens > semantic_budget {
-            dropped_neighbors += 1;
+        if used_tokens + tokens > packing_budget {
+            if hop > 0 {
+                dropped_neighbors += 1;
+            }
             continue;
         }
 
@@ -205,7 +223,6 @@ pub fn slice_multi(
     // belonging to the target nodes' own files, so config context never
     // crowds out the core call graph and never leaks unrelated repo config.
     if include_configs {
-        const CONFIG_MAX_TOKENS: usize = 200;
         const CONFIG_MAX_REFS: usize = 5;
 
         // Source files of all target nodes (deduplicated).
@@ -227,7 +244,6 @@ pub fn slice_multi(
             let sql = format!(
                 "SELECT src_file, ref_kind, ref_key, coalesce(detail, dst_file) AS payload FROM asset_refs
                  WHERE src_file IN ({placeholders})
-                    OR src_file NOT LIKE '%/%'
                  ORDER BY ref_kind, ref_key
                  LIMIT 50"
             );
@@ -250,8 +266,11 @@ pub fn slice_multi(
                     None => format!("[{ref_kind}] {ref_key}  ({src_file})"),
                 };
                 let t = estimate_tokens(&content);
-                if config_tokens + t > CONFIG_MAX_TOKENS {
-                    break;
+                let remaining_budget = budget_tokens.saturating_sub(used_tokens);
+                let remaining_config_budget = config_budget.saturating_sub(config_tokens);
+                let remaining = remaining_budget.min(remaining_config_budget);
+                if t > remaining {
+                    continue;
                 }
                 config_tokens += t;
                 config_count += 1;
@@ -399,5 +418,94 @@ mod tests {
         );
         assert!(bundle.nodes.iter().any(|node| node.id == "mod.py::first"));
         assert!(bundle.nodes.iter().any(|node| node.id == "mod.py::second"));
+    }
+
+    #[test]
+    fn target_and_neighbors_never_exceed_small_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init_db(&conn).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('mod.py', 'hash', 'python', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (
+                id, kind, name, qualified_name, file_path,
+                start_line, end_line, start_byte, end_byte,
+                kb_l0_sig, kb_l1_contract
+             ) VALUES ('mod.py::target', 'func', 'target', 'target', 'mod.py',
+                       1, 2, 0, 0, 'def target_with_a_long_signature():', '')",
+            [],
+        )
+        .unwrap();
+
+        let bundle = slice_context(&conn, Path::new("."), "mod.py::target", 5, 1, false).unwrap();
+
+        assert!(bundle.used_tokens <= bundle.budget_tokens);
+        assert!(bundle.nodes.iter().all(|node| node.tokens <= bundle.budget_tokens));
+    }
+
+    #[test]
+    fn config_refs_are_capped_for_budgets_below_reserve_and_do_not_leak_roots() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init_db(&conn).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('src/mod.py', 'hash', 'python', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('package.json', 'hash', 'json', 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (
+                id, kind, name, qualified_name, file_path,
+                start_line, end_line, start_byte, end_byte,
+                kb_l0_sig, kb_l1_contract
+             ) VALUES ('src/mod.py::target', 'func', 'target', 'target', 'src/mod.py',
+                       1, 2, 0, 0, 'def target():', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_refs (src_file, ref_kind, ref_key, dst_file)
+             VALUES ('src/mod.py', 'import', 'requests', 'requests')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_refs (src_file, ref_kind, ref_key, dst_file)
+             VALUES ('package.json', 'manifest', 'name', 'verigraph')",
+            [],
+        )
+        .unwrap();
+
+        let bundle = slice_context(
+            &conn,
+            Path::new("."),
+            "src/mod.py::target",
+            100,
+            1,
+            true,
+        )
+        .unwrap();
+
+        assert!(bundle.used_tokens <= 100);
+        assert!(bundle.nodes.iter().all(|node| node.file_path != "package.json"));
+        assert!(bundle.nodes.iter().all(|node| node.tokens <= 100));
     }
 }

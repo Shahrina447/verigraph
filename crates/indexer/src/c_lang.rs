@@ -20,8 +20,10 @@ pub fn parse_c_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
 
     let mut parsed = ParsedFile::new(file_path, LANGUAGE_C, source);
     let Some(tree) = parser.parse(source, None) else {
+        parsed.has_parse_error = true;
         return Ok(parsed);
     };
+    parsed.has_parse_error = tree.root_node().has_error();
 
     let mut scope_stack: Vec<String> = vec![format!("file::{file_path}")];
     walk_node(&mut parsed, tree.root_node(), source, file_path, &mut scope_stack)?;

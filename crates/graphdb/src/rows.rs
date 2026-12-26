@@ -394,6 +394,17 @@ pub fn insert_edge(
             source_tier,
             kinds::is_semantic(kind) as i64,
         ])?;
+    if kind == kinds::EDGE_CALLS {
+        if let Some(line) = call_line {
+            conn.prepare_cached(sql::CALL_SITE_INSERT)?.execute(params![
+                src_id,
+                dst_id,
+                kind,
+                line,
+                call_expr,
+            ])?;
+        }
+    }
     Ok(())
 }
 
@@ -428,4 +439,58 @@ pub fn mark_import_resolved(conn: &Connection, import_id: i64, node_id: &str) ->
     conn.prepare_cached(sql::IMPORT_RESOLVE_UPDATE)?
         .execute(params![node_id, import_id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_graph() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('src/lib.rs', 'hash', 'rust', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for id in ["src/lib.rs::caller", "src/lib.rs::callee"] {
+            conn.execute(
+                "INSERT INTO nodes
+                 (id, kind, name, qualified_name, file_path, start_line, end_line,
+                  start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+                 VALUES (?1, 'func', ?1, ?1, 'src/lib.rs', 1, 1, 0, 0, '', '')",
+                [id],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn repeated_call_sites_share_one_graph_edge() {
+        let conn = call_graph();
+        for (line, expression) in [(3, "callee()"), (8, "callee()"), (8, "callee()")] {
+            insert_edge(
+                &conn,
+                "src/lib.rs::caller",
+                "src/lib.rs::callee",
+                kinds::EDGE_CALLS,
+                Some(line),
+                Some(expression),
+                kinds::CONF_AST_SCOPE,
+                kinds::TIER_AST_SCOPE,
+            )
+            .unwrap();
+        }
+
+        let graph_edges: i64 = conn
+            .query_row("SELECT COUNT(*) FROM edges", [], |row| row.get(0))
+            .unwrap();
+        let call_sites: i64 = conn
+            .query_row("SELECT COUNT(*) FROM edge_call_sites", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(graph_edges, 1);
+        assert_eq!(call_sites, 2);
+    }
 }

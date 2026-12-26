@@ -138,9 +138,88 @@ pub fn parse_file(rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
     parser.parse_file(rel_path, source)
 }
 
+pub(crate) fn parse_candidate_file(
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<Option<ParsedFile>> {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if manifest::is_manifest(rel_path) {
+        return manifest::parse_manifest(rel_path, bytes).map(Some);
+    }
+
+    if let Some(parser) = parser_for_extension(&ext) {
+        let source = String::from_utf8_lossy(bytes);
+        return parser.parse_file(rel_path, source.as_bytes()).map(Some);
+    }
+
+    let shebang_lang = lang::shebang_language(bytes);
+    if ext.is_empty() || rel_path.rsplit('/').next().map(|n| !n.contains('.')).unwrap_or(false) {
+        let routed_ext = match shebang_lang {
+            Some("python") => Some("py"),
+            Some("javascript") => Some("js"),
+            _ => None,
+        };
+        if let Some(parser) = routed_ext.and_then(parser_for_extension) {
+            let source = String::from_utf8_lossy(bytes);
+            return parser.parse_file(rel_path, source.as_bytes()).map(Some);
+        }
+    }
+
+    if let Some(language) = lang::tier2_language(&ext).or(shebang_lang) {
+        return Ok(Some(build_text_file_node(rel_path, language, bytes)));
+    }
+    if let Some(language) = lang::tier3_language(&ext) {
+        return Ok(Some(build_text_file_node(rel_path, language, bytes)));
+    }
+
+    Ok(None)
+}
+
 /// XXH3-64 content hash (the `files.content_hash` column).
 pub fn content_hash(bytes: &[u8]) -> String {
     format!("{:016x}", xxh3_64(bytes))
+}
+
+pub(crate) fn remove_indexed_file_rows(conn: &Connection, rel_path: &str) -> Result<()> {
+    conn.prepare_cached(graphdb::sql::DELETE_FILE_FTS)?
+        .execute(params![rel_path])?;
+    conn.prepare_cached(graphdb::sql::DELETE_FILE_ROW)?
+        .execute(params![rel_path])?;
+    conn.prepare_cached("DELETE FROM skipped_files WHERE file_path = ?1")?
+        .execute(params![rel_path])?;
+    Ok(())
+}
+
+pub(crate) fn remove_stale_files(conn: &Connection, candidates: &[String]) -> Result<()> {
+    let candidates: std::collections::HashSet<&str> =
+        candidates.iter().map(String::as_str).collect();
+    let indexed_paths = {
+        let mut stmt = conn.prepare("SELECT file_path FROM files")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for path in indexed_paths {
+        if !candidates.contains(path.as_str()) {
+            remove_indexed_file_rows(conn, &path)?;
+        }
+    }
+
+    let skipped_paths = {
+        let mut stmt = conn.prepare("SELECT file_path FROM skipped_files")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for path in skipped_paths {
+        if !candidates.contains(path.as_str()) {
+            remove_indexed_file_rows(conn, &path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Index or re-index a single file. Returns true when the file was (re-)
@@ -169,6 +248,7 @@ fn index_file_inner(
 
     // ── Too large ────────────────────────────────────────────────────────────
     if size > lang::MAX_FILE_BYTES {
+        remove_indexed_file_rows(conn, rel_path)?;
         graphdb::rows::write_skipped_file(
             conn, rel_path, lang::SkipReason::TooLarge, Some(size as i64), now,
         )?;
@@ -177,6 +257,7 @@ fn index_file_inner(
 
     // ── Binary detection ─────────────────────────────────────────────────────
     if lang::is_binary(&bytes) {
+        remove_indexed_file_rows(conn, rel_path)?;
         graphdb::rows::write_skipped_file(
             conn, rel_path, lang::SkipReason::Binary, Some(size as i64), now,
         )?;
@@ -193,75 +274,29 @@ fn index_file_inner(
         return Ok(false);
     }
 
-    // ── Determine how to index this file ─────────────────────────────────────
-    let ext = Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    // Tier 1: manifest (asset_refs only)
-    if manifest::is_manifest(rel_path) {
-        let parsed = manifest::parse_manifest(rel_path, &bytes)?;
-        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-        return Ok(true);
-    }
-
-    // Tier 1: full AST parser
-    if let Some(parser) = parser_for_extension(&ext) {
-        // Use lossy UTF-8 to avoid dropping files with legacy encodings
-        let source = String::from_utf8_lossy(&bytes);
-        let source_bytes = source.as_bytes();
-        let parsed = parser.parse_file(rel_path, source_bytes)?;
-        if parsed.has_parse_error {
+    match parse_candidate_file(rel_path, &bytes)? {
+        Some(parsed) => {
+            let has_parse_error = parsed.has_parse_error;
             graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-            graphdb::rows::mark_parse_error(conn, rel_path)?;
-            return Ok(true);
-        }
-        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-        return Ok(true);
-    }
-
-    // Shebang detection for extensionless files
-    let shebang_lang = lang::shebang_language(&bytes);
-    if ext.is_empty() || rel_path.rsplit('/').next().map(|n| !n.contains('.')).unwrap_or(false) {
-        if let Some(lang_label) = shebang_lang {
-            // Route to the right Tier 1 parser if we have one
-            let routed_ext = match lang_label {
-                "python"     => Some("py"),
-                "javascript" => Some("js"),
-                _            => None,
-            };
-            if let Some(rext) = routed_ext {
-                if let Some(parser) = parser_for_extension(rext) {
-                    let source = String::from_utf8_lossy(&bytes);
-                    let parsed = parser.parse_file(rel_path, source.as_bytes())?;
-                    graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-                    return Ok(true);
-                }
+            conn.prepare_cached("DELETE FROM skipped_files WHERE file_path = ?1")?
+                .execute(params![rel_path])?;
+            if has_parse_error {
+                graphdb::rows::mark_parse_error(conn, rel_path)?;
             }
+            Ok(true)
+        }
+        None => {
+            remove_indexed_file_rows(conn, rel_path)?;
+            graphdb::rows::write_skipped_file(
+                conn,
+                rel_path,
+                lang::SkipReason::UnsupportedExt,
+                Some(size as i64),
+                now,
+            )?;
+            Ok(false)
         }
     }
-
-    // Tier 2: outline / regex fallback for text languages without full grammar
-    if let Some(lang_label) = lang::tier2_language(&ext).or_else(|| shebang_lang) {
-        let parsed = build_text_file_node(rel_path, lang_label, &bytes);
-        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-        return Ok(true);
-    }
-
-    // Tier 3: config / doc asset — file node + FTS content, no call graph
-    if let Some(lang_label) = lang::tier3_language(&ext) {
-        let parsed = build_text_file_node(rel_path, lang_label, &bytes);
-        graphdb::rows::write_parsed_file(conn, &parsed, &hash, now)?;
-        return Ok(true);
-    }
-
-    // No handler → record as unsupported so we have full accountability
-    graphdb::rows::write_skipped_file(
-        conn, rel_path, lang::SkipReason::UnsupportedExt, Some(size as i64), now,
-    )?;
-    Ok(false)
 }
 
 /// Collect repo-relative, forward-slash paths of all parseable files: every
@@ -355,12 +390,18 @@ pub fn index_repository(conn: &Connection, repo_root: &Path) -> Result<IndexStat
     if candidates.len() <= 1 {
         let mut stats = IndexStats { indexed: 0, skipped: 0, skipped_binary: 0, skipped_too_large: 0, skipped_unsupported: 0, has_parse_errors: 0 };
         let tx = conn.unchecked_transaction()?;
+        remove_stale_files(&tx, &candidates)?;
         for rel_path in &candidates {
             match index_file_inner(&tx, repo_root, rel_path, now)? {
                 true => stats.indexed += 1,
                 false => stats.skipped += 1,
             }
         }
+        stats.has_parse_errors = tx.query_row(
+            "SELECT COUNT(*) FROM files WHERE has_parse_error = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
         tx.commit()?;
         return Ok(stats);
     }
@@ -387,6 +428,21 @@ fn check_foreign_keys(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn local_test_root(name: &str) -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/indexer-tests")
+            .join(format!(
+                "{name}_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
 
     /// Parse + write a fixture exactly as the index paths do (writer creates
     /// the files row and the file node).
@@ -728,6 +784,114 @@ render(<Card title=\"x\" />);
             .query_row("SELECT COUNT(*) FROM kb_fts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(fts_after, symbol_nodes);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn audit_parallel_index_handles_fallbacks_limits_and_deleted_files() {
+        let root = local_test_root("parallel-limits");
+        fs::write(root.join("a.go"), b"package demo\nfunc Run() {}\n").unwrap();
+        fs::write(root.join("b.yaml"), b"name: demo\n").unwrap();
+        fs::write(root.join("c.py"), b"def keep():\n    return 1\n").unwrap();
+        fs::write(root.join("d.py"), b"def became_binary():\n    return 1\n").unwrap();
+        fs::write(root.join("e.py"), b"def became_large():\n    return 1\n").unwrap();
+        fs::write(root.join("removed.py"), b"def removed():\n    return 1\n").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let initial = index_repository(&conn, &root).unwrap();
+        assert_eq!(initial.indexed, 6);
+
+        fs::write(root.join("d.py"), b"\0def became_binary():\n    return 2\n").unwrap();
+        fs::write(root.join("e.py"), vec![b'x'; lang::MAX_FILE_BYTES + 1]).unwrap();
+        fs::remove_file(root.join("removed.py")).unwrap();
+
+        let rerun = index_repository(&conn, &root).unwrap();
+        assert_eq!(rerun.indexed, 0);
+        assert_eq!(rerun.skipped, 5);
+        assert_eq!(rerun.skipped_binary, 1);
+        assert_eq!(rerun.skipped_too_large, 1);
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 3);
+        let fallback_languages: Vec<(String, String)> = conn
+            .prepare("SELECT file_path, language FROM files WHERE file_path IN ('a.go', 'b.yaml') ORDER BY file_path")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            fallback_languages,
+            vec![
+                ("a.go".to_string(), "go".to_string()),
+                ("b.yaml".to_string(), "yaml".to_string())
+            ]
+        );
+        let skipped: Vec<(String, String)> = conn
+            .prepare("SELECT file_path, reason FROM skipped_files ORDER BY file_path")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            skipped,
+            vec![
+                ("d.py".to_string(), "binary".to_string()),
+                ("e.py".to_string(), "too_large".to_string())
+            ]
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE file_path IN ('d.py', 'e.py', 'removed.py')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn audit_tree_sitter_parse_errors_are_persisted_consistently() {
+        let root = local_test_root("parse-errors");
+        let malformed = [
+            ("broken.py", b"def broken(:\n    pass\n".as_slice()),
+            ("broken.ts", b"function broken( {\n".as_slice()),
+            ("broken.c", b"int broken( {\n".as_slice()),
+            ("broken.rs", b"fn broken( {\n".as_slice()),
+        ];
+        for (path, source) in malformed {
+            fs::write(root.join(path), source).unwrap();
+            assert!(parse_file(path, source).unwrap().has_parse_error, "{path}");
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let stats = index_repository(&conn, &root).unwrap();
+        assert_eq!(stats.has_parse_errors, 4);
+        let errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files WHERE has_parse_error = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 4);
+
+        let serial_conn = Connection::open_in_memory().unwrap();
+        init_schema(&serial_conn).unwrap();
+        assert!(index_file(&serial_conn, &root, "broken.py", 1).unwrap());
+        let serial_error: i64 = serial_conn
+            .query_row(
+                "SELECT has_parse_error FROM files WHERE file_path = 'broken.py'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serial_error, 1);
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -1,0 +1,3 @@
+[verigraph-index] parse 6.67s | flush 8.97s | total 15.64s (21357 changed files)
+[verigraph-index] indexed 21357 files in 17.49s
+Done! Indexed: 21357 | Skipped: 7894 -> home-assistant-v3.db

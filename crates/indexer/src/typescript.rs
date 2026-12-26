@@ -33,8 +33,10 @@ pub fn parse_module_file(file_path: &str, source: &[u8], ext: &str) -> Result<Pa
 
     let mut parsed = ParsedFile::new(file_path, language, source);
     let Some(tree) = parser.parse(source, None) else {
+        parsed.has_parse_error = true;
         return Ok(parsed);
     };
+    parsed.has_parse_error = tree.root_node().has_error();
 
     let module_qname = file_path
         .trim_end_matches(".tsx")

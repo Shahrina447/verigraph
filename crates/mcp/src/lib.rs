@@ -266,58 +266,8 @@ impl VerigraphServer {
             .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
 
-        let fts_query = format!("{}*", params.query.replace('"', ""));
-        let mut fts_stmt = conn
-            .prepare(
-                "SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line
-             FROM kb_fts f
-             JOIN nodes n ON n.id = f.node_id
-             WHERE kb_fts MATCH ?1
-             ORDER BY rank
-             LIMIT ?2",
-            )
+        let (fts_hits, mut hits) = search_symbol_hits(&conn, &params.query, params.limit)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let fts_hits: Vec<SearchHit> = fts_stmt
-            .query_map(params![fts_query, lang::tuning::FTS_FUSION_CANDIDATES], |r| {
-                Ok(SearchHit {
-                    node_id: r.get(0)?,
-                    kind: r.get(1)?,
-                    qualified_name: r.get(2)?,
-                    file_path: r.get(3)?,
-                    start_line: r.get(4)?,
-                })
-            })
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        #[allow(unused_mut)]
-        let mut hits = if fts_hits.is_empty() {
-            let pattern = format!("%{}%", params.query);
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, kind, qualified_name, file_path, start_line
-                 FROM nodes
-                 WHERE name LIKE ?1 OR qualified_name LIKE ?1
-                 ORDER BY length(qualified_name)
-                 LIMIT ?2",
-                )
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            stmt.query_map(params![pattern, params.limit as i64], |r| {
-                Ok(SearchHit {
-                    node_id: r.get(0)?,
-                    kind: r.get(1)?,
-                    qualified_name: r.get(2)?,
-                    file_path: r.get(3)?,
-                    start_line: r.get(4)?,
-                })
-            })
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .filter_map(|r| r.ok())
-            .collect()
-        } else {
-            fts_hits.clone()
-        };
 
         #[cfg(any(feature = "embeddings", feature = "fastembed"))]
         if params.hybrid == Some(true) {
@@ -329,7 +279,8 @@ impl VerigraphServer {
                 let rows = stmt
                     .query_map([], |r| r.get::<_, String>(0))
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                rows.filter_map(|r| r.ok()).collect()
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
             };
 
             if !available_models.is_empty() {
@@ -715,8 +666,7 @@ fn trace_direction(
         let mut stmt = conn.prepare(&sql)?;
         let neighbors: Vec<(String, String, String)> = stmt
             .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         for (nid, qname, file_path) in neighbors {
             if visited.insert(nid.clone()) {
@@ -732,6 +682,78 @@ fn trace_direction(
     }
 
     Ok(results)
+}
+
+fn search_symbol_hits(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> rusqlite::Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+    let fts_query = format!("{}*", query.replace('"', ""));
+    let fts_result = {
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.kind, n.qualified_name, n.file_path, n.start_line
+             FROM kb_fts f
+             JOIN nodes n ON n.id = f.node_id
+             WHERE kb_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2",
+        )?;
+        stmt.query_map(
+            params![fts_query, lang::tuning::FTS_FUSION_CANDIDATES],
+            |r| {
+                Ok(SearchHit {
+                    node_id: r.get(0)?,
+                    kind: r.get(1)?,
+                    qualified_name: r.get(2)?,
+                    file_path: r.get(3)?,
+                    start_line: r.get(4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let fts_hits = match fts_result {
+        Ok(hits) => hits,
+        Err(error) if is_malformed_fts_query(&error) => {
+            eprintln!("[verigraph] FTS query rejected ({error}); falling back to LIKE");
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+
+    let hits = if fts_hits.is_empty() {
+        let pattern = format!("%{query}%");
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, qualified_name, file_path, start_line
+             FROM nodes
+             WHERE name LIKE ?1 OR qualified_name LIKE ?1
+             ORDER BY length(qualified_name)
+             LIMIT ?2",
+        )?;
+        stmt.query_map(params![pattern, limit as i64], |r| {
+            Ok(SearchHit {
+                node_id: r.get(0)?,
+                kind: r.get(1)?,
+                qualified_name: r.get(2)?,
+                file_path: r.get(3)?,
+                start_line: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        fts_hits.clone()
+    };
+
+    Ok((fts_hits, hits))
+}
+
+fn is_malformed_fts_query(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(_, Some(message))
+            if message.to_ascii_lowercase().contains("fts5")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +792,7 @@ pub(crate) fn reindex_single_file(
 /// Remove all indexed graph/FTS records for a deleted Python file.
 pub(crate) fn remove_deleted_file(conn: &Connection, rel_path: &str) -> Result<()> {
     clear_file_records(conn, rel_path)?;
-    slicer::schema::refresh_call_counts(conn)?;
+    resolver::resolve_edges(conn)?;
     Ok(())
 }
 
@@ -803,4 +825,125 @@ pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf, watch: bool) -> Res
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_file(conn: &Connection, path: &str) {
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES (?1, 'hash', 'python', 0, 0)",
+            params![path],
+        )
+        .unwrap();
+    }
+
+    fn add_node(conn: &Connection, id: &str, name: &str, path: &str) {
+        conn.execute(
+            "INSERT INTO nodes (
+                id, kind, name, qualified_name, file_path, start_line, end_line,
+                start_byte, end_byte, kb_l0_sig, kb_l1_contract
+             ) VALUES (?1, 'func', ?2, ?2, ?3, 1, 1, 0, 0, '', '')",
+            params![id, name, path],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn malformed_special_character_fts_query_falls_back_to_like() {
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        add_file(&conn, "src/cpp.py");
+        add_node(&conn, "src/cpp.py::C++", "C++", "src/cpp.py");
+        conn.execute(
+            "INSERT INTO kb_fts (node_id, name, qualified_name) VALUES (?1, ?2, ?2)",
+            params!["src/cpp.py::C++", "C++"],
+        )
+        .unwrap();
+
+        let (fts_hits, hits) = search_symbol_hits(&conn, "C++", 5).unwrap();
+
+        assert!(fts_hits.is_empty());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node_id, "src/cpp.py::C++");
+    }
+
+    #[test]
+    fn deleting_file_resolves_remaining_refs_and_refreshes_call_counts() {
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        for path in ["src/caller.py", "src/one.py", "src/two.py"] {
+            add_file(&conn, path);
+        }
+        add_node(&conn, "src/caller.py::caller", "caller", "src/caller.py");
+        add_node(&conn, "src/one.py::helper", "helper", "src/one.py");
+        add_node(&conn, "src/two.py::helper", "helper", "src/two.py");
+        conn.execute(
+            "INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line)
+             VALUES ('src/caller.py::caller', 'helper', 'calls', 'src/caller.py', 2)",
+            [],
+        )
+        .unwrap();
+
+        resolver::resolve_edges(&conn).unwrap();
+        let initial_edges: i64 = conn
+            .query_row("SELECT COUNT(*) FROM edges WHERE kind = 'calls'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(initial_edges, 0, "the duplicate targets must be ambiguous");
+
+        remove_deleted_file(&conn, "src/two.py").unwrap();
+
+        let edge: String = conn
+            .query_row(
+                "SELECT dst_id FROM edges
+                 WHERE src_id = 'src/caller.py::caller' AND kind = 'calls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edge, "src/one.py::helper");
+        let caller_outbound: i64 = conn
+            .query_row(
+                "SELECT outbound_count FROM nodes WHERE id = 'src/caller.py::caller'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let target_inbound: i64 = conn
+            .query_row(
+                "SELECT inbound_count FROM nodes WHERE id = 'src/one.py::helper'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(caller_outbound, 1);
+        assert_eq!(target_inbound, 1);
+    }
+
+    #[test]
+    fn trace_propagates_row_collection_errors() {
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        add_file(&conn, "src/caller.py");
+        add_file(&conn, "src/callee.py");
+        add_node(&conn, "src/caller.py::caller", "caller", "src/caller.py");
+        add_node(&conn, "src/callee.py::callee", "callee", "src/callee.py");
+        conn.execute(
+            "UPDATE nodes SET qualified_name = X'00' WHERE id = 'src/callee.py::callee'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (src_id, dst_id, kind, confidence, source_tier, is_semantic)
+             VALUES ('src/caller.py::caller', 'src/callee.py::callee', 'calls', 1.0, 'ast_scope', 1)",
+            [],
+        )
+        .unwrap();
+
+        assert!(trace_direction(&conn, "src/caller.py::caller", 1, "outbound").is_err());
+    }
 }

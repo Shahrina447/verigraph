@@ -22,46 +22,87 @@ struct OllamaEmbedRequest<'a> {
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(node_embeddings)")?;
-    let columns = stmt
+    let table_info = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    if !columns.is_empty() && !columns.iter().any(|column| column == "model") {
-        conn.execute_batch(
-            "ALTER TABLE node_embeddings RENAME TO node_embeddings_legacy;
-             CREATE TABLE node_embeddings (
-                 node_id TEXT PRIMARY KEY,
-                 model TEXT NOT NULL,
-                 dim INTEGER NOT NULL,
-                 vec BLOB NOT NULL,
-                 FOREIGN KEY(node_id) REFERENCES nodes(id) ON DELETE CASCADE
-             );",
-        )?;
-
-        let mut legacy_stmt = conn.prepare("PRAGMA table_info(node_embeddings_legacy)")?;
-        let legacy_columns = legacy_stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if legacy_columns.iter().any(|column| column == "model_name")
-            && legacy_columns.iter().any(|column| column == "dims")
-            && legacy_columns.iter().any(|column| column == "embedding")
-        {
-            conn.execute(
-                "INSERT OR REPLACE INTO node_embeddings (node_id, model, dim, vec)
-                 SELECT node_id, model_name, dims, embedding
-                 FROM node_embeddings_legacy",
-                [],
-            )?;
-        }
-        conn.execute("DROP TABLE node_embeddings_legacy", [])?;
+    if table_info.is_empty() {
+        return create_embedding_table(conn);
     }
 
+    let (has_node_id, has_model, has_dim, has_vec, node_id_pk, model_pk) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(node_embeddings)")?;
+        let info = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (
+            info.iter().any(|(name, _)| name == "node_id"),
+            info.iter().any(|(name, _)| name == "model"),
+            info.iter().any(|(name, _)| name == "dim"),
+            info.iter().any(|(name, _)| name == "vec"),
+            info.iter()
+                .find(|(name, _)| name == "node_id")
+                .map_or(0, |(_, pk)| *pk),
+            info.iter()
+                .find(|(name, _)| name == "model")
+                .map_or(0, |(_, pk)| *pk),
+        )
+    };
+
+    if has_node_id && has_model && has_dim && has_vec && node_id_pk == 1 && model_pk == 2 {
+        return Ok(());
+    }
+
+    let legacy_layout = table_info.iter().any(|column| column == "model_name")
+        && table_info.iter().any(|column| column == "dims")
+        && table_info.iter().any(|column| column == "embedding");
+    if !has_node_id || !(has_model && has_dim && has_vec) && !legacy_layout {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE node_embeddings RENAME TO node_embeddings_legacy;
+         CREATE TABLE node_embeddings (
+             node_id TEXT NOT NULL,
+             model   TEXT NOT NULL,
+             dim     INTEGER NOT NULL,
+             vec     BLOB NOT NULL,
+             PRIMARY KEY (node_id, model),
+             FOREIGN KEY(node_id) REFERENCES nodes(id) ON DELETE CASCADE
+         );",
+    )?;
+    if has_model && has_dim && has_vec {
+        tx.execute(
+            "INSERT INTO node_embeddings (node_id, model, dim, vec)
+             SELECT node_id, model, dim, vec FROM node_embeddings_legacy",
+            [],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO node_embeddings (node_id, model, dim, vec)
+             SELECT node_id, model_name, dims, embedding
+             FROM node_embeddings_legacy",
+            [],
+        )?;
+    }
+    tx.execute_batch("DROP TABLE node_embeddings_legacy;")?;
+    tx.commit()
+}
+
+fn create_embedding_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS node_embeddings (
-            node_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
             model   TEXT NOT NULL,
             dim     INTEGER NOT NULL,
             vec     BLOB NOT NULL,
+            PRIMARY KEY (node_id, model),
             FOREIGN KEY(node_id) REFERENCES nodes(id) ON DELETE CASCADE
         );",
     )
@@ -457,5 +498,54 @@ mod tests {
             .unwrap();
         assert_eq!(model, "old-model");
         assert_eq!(dim, 1);
+
+        store_embedding(&conn, "node::one", "new-model", &[0.5, 1.0]).unwrap();
+        let model_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT model) FROM node_embeddings
+                 WHERE node_id = 'node::one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model_count, 2);
+    }
+
+    #[test]
+    fn migrates_single_model_key_to_composite_key_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE nodes (id TEXT PRIMARY KEY);
+             CREATE TABLE node_embeddings (
+                 node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                 model TEXT NOT NULL,
+                 dim INTEGER NOT NULL,
+                 vec BLOB NOT NULL
+             );
+             INSERT INTO nodes (id) VALUES ('node::one');
+             INSERT INTO node_embeddings (node_id, model, dim, vec)
+             VALUES ('node::one', 'first-model', 1, X'0000803F');",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+        store_embedding(&conn, "node::one", "second-model", &[0.25]).unwrap();
+
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM node_embeddings WHERE node_id = 'node::one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let primary_key_columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('node_embeddings') WHERE pk > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(primary_key_columns, 2);
     }
 }

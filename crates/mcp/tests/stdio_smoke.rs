@@ -72,18 +72,18 @@ fn read_msg(reader: &mut impl BufRead) -> String {
 #[test]
 fn test_mcp_smoke() {
     let bin = binary_path();
-    if !bin.exists() {
-        eprintln!("Binary not found at {bin:?}. Run `cargo build --bin verigraph` first.");
-        return; // soft-skip rather than panic if not built
-    }
+    assert!(
+        bin.exists(),
+        "Binary not found at {bin:?}. Run `cargo build --bin verigraph` first."
+    );
 
     let db = db_path();
     let repo = repo_path();
 
-    if !std::path::Path::new(&db).exists() {
-        eprintln!("DB not found at {db}. Skipping smoke test.");
-        return;
-    }
+    assert!(
+        std::path::Path::new(&db).exists(),
+        "DB not found at {db}; configure VERIGRAPH_DB or index a repository first."
+    );
 
     let mut child = Command::new(&bin)
         .args(["serve", "--db", &db, "--repo", &repo])
@@ -213,10 +213,10 @@ fn test_mcp_smoke() {
 #[test]
 fn test_mcp_watch_live_reindex() {
     let bin = binary_path();
-    if !bin.exists() {
-        eprintln!("Binary not found at {bin:?}. Run `cargo build --bin verigraph` first.");
-        return;
-    }
+    assert!(
+        bin.exists(),
+        "Binary not found at {bin:?}. Run `cargo build --bin verigraph` first."
+    );
 
     let tmp_root = env::temp_dir().join(format!("verigraph_watch_smoke_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);

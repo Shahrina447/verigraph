@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::parallel_parse::{self, ParsedFileBox};
-use crate::{IndexStats, check_foreign_keys};
+use crate::{IndexStats, check_foreign_keys, remove_indexed_file_rows, remove_stale_files};
 
 pub(crate) fn index_parallel(
     conn: &Connection,
@@ -46,14 +46,30 @@ pub(crate) fn index_parallel(
 
     // ── Parse phase: all cores ────────────────────────────────────────────
     let parse_started = Instant::now();
-    let chunk_results: Vec<Vec<ParsedFileBox>> = candidates
+    let chunk_results = candidates
         .par_chunks(lang::tuning::PARSE_CHUNK_SIZE)
         .map(|chunk| parallel_parse::parse_chunk(repo_root, chunk, &existing_hashes))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<Vec<ParsedFileBox>>>>();
+    let chunk_results = match chunk_results {
+        Ok(results) => results,
+        Err(parse_error) => {
+            if clean_database {
+                conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|restore_error| {
+                    anyhow::anyhow!(
+                        "{parse_error}; also failed to re-enable foreign keys after parsing: {restore_error}"
+                    )
+                })?;
+            }
+            return Err(parse_error);
+        }
+    };
 
     let parsed_files: Vec<ParsedFileBox> = chunk_results.into_iter().flatten().collect();
     let indexed = parsed_files.iter().filter(|f| f.parsed.is_some()).count();
-    let skipped  = parsed_files.iter().filter(|f| f.parsed.is_none()).count();
+    let skipped = parsed_files.len() - indexed;
+    let skipped_binary = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::Binary)).count();
+    let skipped_too_large = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::TooLarge)).count();
+    let skipped_unsupported = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::UnsupportedExt)).count();
     let parse_elapsed = parse_started.elapsed();
 
     // ── Flush phase: single writer ────────────────────────────────────────
@@ -65,19 +81,38 @@ pub(crate) fn index_parallel(
             graphdb::drop_secondary_indexes(conn)?;
         }
 
-        // Collect only the changed files; skip unchanged (parsed == None).
+        // Collect only the changed files; unchanged and skipped files have no parsed rows.
         let changed: Vec<&graphdb::rows::ParsedFile> = parsed_files
             .iter()
             .filter_map(|f| f.parsed.as_ref())
             .collect();
         let hashes: Vec<&str> = parsed_files
             .iter()
-            .filter(|f| f.parsed.is_some())
-            .map(|f| f.hash.as_str())
+            .filter_map(|f| f.parsed.as_ref().map(|_| f.hash.as_deref().unwrap()))
             .collect();
 
         let tx = conn.unchecked_transaction()?;
+        remove_stale_files(&tx, &candidates)?;
+        for (rel_path, file) in candidates.iter().zip(&parsed_files) {
+            if let Some(reason) = file.skip_reason {
+                remove_indexed_file_rows(&tx, rel_path)?;
+                graphdb::rows::write_skipped_file(
+                    &tx,
+                    rel_path,
+                    reason,
+                    Some(file.size_bytes as i64),
+                    now,
+                )?;
+            } else if file.parsed.is_some() {
+                tx.execute("DELETE FROM skipped_files WHERE file_path = ?1", [rel_path])?;
+            }
+        }
         graphdb::flush_batch(&tx, &changed, &hashes, now, clean_database)?;
+        for file in parsed_files.iter().filter_map(|file| file.parsed.as_ref()) {
+            if file.has_parse_error {
+                graphdb::rows::mark_parse_error(&tx, &file.file_path)?;
+            }
+        }
         tx.commit()?;
 
         // Rebuild secondary indexes after the bulk-load.
@@ -92,7 +127,19 @@ pub(crate) fn index_parallel(
             started.elapsed().as_secs_f32(),
         );
 
-        Ok(IndexStats { indexed, skipped, skipped_binary: 0, skipped_too_large: 0, skipped_unsupported: 0, has_parse_errors: 0 })
+        let has_parse_errors = conn.query_row(
+            "SELECT COUNT(*) FROM files WHERE has_parse_error = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
+        Ok(IndexStats {
+            indexed,
+            skipped,
+            skipped_binary,
+            skipped_too_large,
+            skipped_unsupported,
+            has_parse_errors,
+        })
     })();
 
     if clean_database {

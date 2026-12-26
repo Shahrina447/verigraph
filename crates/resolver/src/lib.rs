@@ -14,7 +14,8 @@ use graphdb::rows as db_rows;
 use lang::kinds;
 use lang::tuning;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::Path;
 
 use modules::{ModuleIndex, find_node, is_barrel};
@@ -32,6 +33,102 @@ pub struct ResolveStats {
     pub dropped_unknown_receiver: usize,
 }
 
+struct CallNodeIndex {
+    by_file_name: HashMap<(String, String), String>,
+    by_class_name: HashMap<(String, String), String>,
+    by_pkg_name: HashMap<(String, String), Option<String>>,
+    by_pkg_qname: HashMap<(String, String), Option<String>>,
+    global_by_name: HashMap<String, Option<String>>,
+}
+
+fn insert_unique<K: Eq + Hash>(map: &mut HashMap<K, Option<String>>, key: K, id: &str) {
+    map.entry(key)
+        .and_modify(|slot| *slot = None)
+        .or_insert_with(|| Some(id.to_string()));
+}
+
+impl CallNodeIndex {
+    fn load(conn: &Connection) -> Result<Self> {
+        let mut by_file_name = HashMap::new();
+        let mut by_class_name = HashMap::new();
+        let mut by_pkg_name = HashMap::new();
+        let mut by_pkg_qname = HashMap::new();
+        let mut global_by_name = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, qualified_name, file_path
+             FROM nodes WHERE kind IN ('func', 'class')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (id, kind, name, qualified_name, file_path) = row?;
+            by_file_name.insert((file_path.clone(), name.clone()), id.clone());
+            if kind == "func" {
+                if let Some((_, scoped_name)) = id.split_once("::")
+                    && let Some((class_name, _)) = scoped_name
+                        .rsplit_once('.')
+                {
+                    by_class_name
+                        .insert((format!("{file_path}::{class_name}"), name.clone()), id.clone());
+                }
+            }
+
+            insert_unique(&mut global_by_name, name.clone(), &id);
+            if let Some((pkg_dir, _)) = file_path.rsplit_once('/')
+                && !pkg_dir.is_empty()
+            {
+                insert_unique(&mut by_pkg_name, (pkg_dir.to_string(), name), &id);
+                let segments: Vec<&str> = qualified_name.split('.').collect();
+                for start in 1..segments.len().saturating_sub(1) {
+                    insert_unique(
+                        &mut by_pkg_qname,
+                        (pkg_dir.to_string(), segments[start..].join(".")),
+                        &id,
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            by_file_name,
+            by_class_name,
+            by_pkg_name,
+            by_pkg_qname,
+            global_by_name,
+        })
+    }
+
+    fn find(&self, file_path: &str, qualified_name: &str) -> Option<String> {
+        if let Some((class_name, name)) = qualified_name.rsplit_once('.') {
+            self.by_class_name
+                .get(&(format!("{file_path}::{class_name}"), name.to_string()))
+                .cloned()
+        } else {
+            self.find_by_file_name(file_path, qualified_name)
+        }
+    }
+
+    fn find_by_file_name(&self, file_path: &str, name: &str) -> Option<String> {
+        self.by_file_name
+            .get(&(file_path.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    fn find_in_class(&self, class_id: &str, name: &str) -> Option<String> {
+        self.by_class_name
+            .get(&(class_id.to_string(), name.to_string()))
+            .cloned()
+    }
+}
+
 pub fn resolve_edges(conn: &Connection) -> Result<ResolveStats> {
     resolve_edges_with_repo(conn, None)
 }
@@ -41,6 +138,7 @@ pub fn resolve_edges_with_repo(
     repo_root: Option<&Path>,
 ) -> Result<ResolveStats> {
     let index = ModuleIndex::load(conn, repo_root)?;
+    let call_nodes = CallNodeIndex::load(conn)?;
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
     let mut stats = ResolveStats {
@@ -191,7 +289,15 @@ pub fn resolve_edges_with_repo(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for (src_id, raw_symbol, file_path, line, enclosing_class) in calls {
+    let total_calls = calls.len();
+    for (i, (src_id, raw_symbol, file_path, line, enclosing_class)) in
+        calls.into_iter().enumerate()
+    {
+        let i = i + 1;
+        if i % 50_000 == 0 {
+            eprintln!("[resolver] processed {i}/{total_calls} calls");
+        }
+
         let normalized_symbol = raw_symbol.replace("->", ".");
         let call_head: String = normalized_symbol
             .split(|c: char| matches!(c, '.' | ':' | '/' | ' '))
@@ -215,6 +321,7 @@ pub fn resolve_edges_with_repo(
         let target = resolve_call(
             conn,
             &index,
+            &call_nodes,
             &raw_symbol,
             &file_path,
             enclosing_class.as_deref(),
@@ -248,6 +355,7 @@ pub fn resolve_edges_with_repo(
 fn resolve_call(
     conn: &Connection,
     index: &ModuleIndex,
+    call_nodes: &CallNodeIndex,
     raw_symbol: &str,
     file_path: &str,
     enclosing_class: Option<&str>,
@@ -264,11 +372,11 @@ fn resolve_call(
             let bare = method.split('.').next().unwrap_or(method);
 
             // Direct method on this class
-            if let Some(id) = find_node(conn, &format!("{file_path}::{class_name}.{bare}"))? {
+            if let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{bare}")) {
                 return Ok(Some(id));
             }
             // Walk inheritance chain
-            if let Some(id) = find_in_parents(conn, file_path, class_name, bare)? {
+            if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, bare)? {
                 return Ok(Some(id));
             }
             // Chained: self.attr.method() — `bare` is an attribute, `method` has more segments.
@@ -282,7 +390,12 @@ fn resolve_call(
                     let chained_method = segs[segs.len() - 1];
                     // Look up `FieldType.method` by scanning type annotations in this file
                     if let Some(id) = resolve_self_field_method(
-                        conn, file_path, class_name, field_name, chained_method,
+                        conn,
+                        call_nodes,
+                        file_path,
+                        class_name,
+                        field_name,
+                        chained_method,
                     )? {
                         return Ok(Some(id));
                     }
@@ -296,7 +409,7 @@ fn resolve_call(
     if head.starts_with("super(") {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             let bare = method.split('.').next().unwrap_or(method);
-            return find_in_parents(conn, file_path, class_name, bare);
+            return find_in_parents(conn, call_nodes, file_path, class_name, bare);
         }
         return Ok(None);
     }
@@ -304,26 +417,45 @@ fn resolve_call(
     if let Some(method) = attr {
         // Same-file class-qualified call (incl. receiver inference output).
         let bare = method.split('.').next().unwrap_or(method);
-        if let Some(id) = find_node(conn, &format!("{file_path}::{head}.{bare}"))? {
+        if let Some(id) = call_nodes.find(file_path, &format!("{head}.{bare}")) {
             return Ok(Some(id));
         }
-        if let Some(id) = find_in_parents(conn, file_path, head, bare)? {
+        if let Some(id) = find_in_parents(conn, call_nodes, file_path, head, bare)? {
             return Ok(Some(id));
         }
         // Module-qualified / imported class-method call.
-        return find_imported_target(conn, index, file_path, head, Some(method));
+        if let Some(id) = find_imported_target(conn, index, file_path, head, Some(method))? {
+            return Ok(Some(id));
+        }
+        // Step 4: same-package unique for method call
+        let method_sym = format!("{head}.{bare}");
+        if let Some(id) = find_same_package_unique(call_nodes, file_path, &method_sym, true) {
+            return Ok(Some(id));
+        }
+        return Ok(None);
     }
 
-    // Bare call: enclosing class method, then module-level symbol, then imports.
+    // Bare call: enclosing class method, then module-level symbol, then imports,
+    // then same-package unique match, then global unique-or-drop.
     if let Some(class_name) = enclosing_class {
-        if let Some(id) = find_node(conn, &format!("{file_path}::{class_name}.{head}"))? {
+        if let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
             return Ok(Some(id));
         }
     }
-    if let Some(id) = find_node(conn, &format!("{file_path}::{head}"))? {
+    if let Some(id) = call_nodes.find(file_path, head) {
         return Ok(Some(id));
     }
-    find_imported_target(conn, index, file_path, head, None)
+    // Step 3: explicit imports
+    if let Some(id) = find_imported_target(conn, index, file_path, head, None)? {
+        return Ok(Some(id));
+    }
+    // Step 4: same-package / same-directory unique match
+    // (critical for HA-style monorepos: async_setup_entry in same integration folder)
+    if let Some(id) = find_same_package_unique(call_nodes, file_path, head, false) {
+        return Ok(Some(id));
+    }
+    // Step 5: global unique-or-drop
+    Ok(find_global_unique(call_nodes, head))
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +467,7 @@ fn resolve_call(
 /// `import` rows for a matching class name, then look up the method on it.
 fn resolve_self_field_method(
     conn: &Connection,
+    call_nodes: &CallNodeIndex,
     file_path: &str,
     class_name: &str,
     _field_name: &str,
@@ -345,22 +478,12 @@ fn resolve_self_field_method(
     // the coordinator type is defined in the same package.
 
     // 1. Same-file: any class that has this method
-    let local_id = conn
-        .prepare_cached(
-            "SELECT id FROM nodes
-             WHERE file_path = ?1
-               AND kind = 'func'
-               AND name = ?2
-             LIMIT 1",
-        )?
-        .query_row(params![file_path, method], |r| r.get::<_, String>(0))
-        .optional()?;
-    if let Some(id) = local_id {
+    if let Some(id) = call_nodes.find_by_file_name(file_path, method) {
         return Ok(Some(id));
     }
 
     // 2. Direct parent of enclosing class (most common HA pattern: entity base classes)
-    if let Some(id) = find_in_parents(conn, file_path, class_name, method)? {
+    if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, method)? {
         return Ok(Some(id));
     }
 
@@ -395,6 +518,7 @@ fn resolve_self_field_method(
 
 fn find_in_parents(
     conn: &Connection,
+    call_nodes: &CallNodeIndex,
     file_path: &str,
     class_name: &str,
     method: &str,
@@ -424,14 +548,53 @@ fn find_in_parents(
             let Some((parent_file, parent_class)) = parent_id.split_once("::") else {
                 continue;
             };
-            let method_id = format!("{parent_file}::{parent_class}.{method}");
-            if let Some(id) = find_node(conn, &method_id)? {
+            let parent_class_id = format!("{parent_file}::{parent_class}");
+            if let Some(id) = call_nodes.find_in_class(&parent_class_id, method) {
                 return Ok(Some(id));
             }
             queue.push_back((parent_id, depth + 1));
         }
     }
     Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: Same-package / same-directory unique match
+// ---------------------------------------------------------------------------
+
+/// Find a unique symbol match inside the same directory (package) as the
+/// calling file. Handles HA-style monorepos where `async_setup_entry` exists
+/// in 1,000+ integrations but only one is in the caller's folder.
+fn find_same_package_unique(
+    call_nodes: &CallNodeIndex,
+    caller_file: &str,
+    symbol_name: &str,
+    exact_qualified: bool,
+) -> Option<String> {
+    let (pkg_dir, _) = caller_file.rsplit_once('/')?;
+    let index = if exact_qualified {
+        &call_nodes.by_pkg_qname
+    } else {
+        &call_nodes.by_pkg_name
+    };
+    index
+        .get(&(pkg_dir.to_string(), symbol_name.to_string()))
+        .cloned()
+        .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Step 5: Global unique-or-drop fallback
+// ---------------------------------------------------------------------------
+
+/// Last resort: if exactly one node with this name exists in the whole repo,
+/// resolve it. If 0 or 2+, return None (ambiguous or external).
+fn find_global_unique(call_nodes: &CallNodeIndex, symbol_name: &str) -> Option<String> {
+    call_nodes
+        .global_by_name
+        .get(symbol_name)
+        .cloned()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -784,5 +947,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dst, "m.py::Grand.helper");
+    }
+
+    #[test]
+    fn parent_lookup_terminates_on_inheritance_cycle() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('m.py', 'h1', 'python', 100, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES
+             ('m.py::A', 'class', 'A', 'm.A', 'm.py', 1, 2, 0, 10, 'class A:', ''),
+             ('m.py::B', 'class', 'B', 'm.B', 'm.py', 3, 4, 0, 10, 'class B:', '')",
+            [],
+        )
+        .unwrap();
+        db_rows::insert_edge_no_meta(
+            &conn,
+            "m.py::A",
+            "m.py::B",
+            kinds::EDGE_INHERITS,
+            kinds::CONF_AST_SCOPE,
+            kinds::TIER_AST_SCOPE,
+        )
+        .unwrap();
+        db_rows::insert_edge_no_meta(
+            &conn,
+            "m.py::B",
+            "m.py::A",
+            kinds::EDGE_INHERITS,
+            kinds::CONF_AST_SCOPE,
+            kinds::TIER_AST_SCOPE,
+        )
+        .unwrap();
+
+        let call_nodes = CallNodeIndex::load(&conn).unwrap();
+        assert!(
+            find_in_parents(&conn, &call_nodes, "m.py", "A", "missing")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn call_node_index_tracks_unique_package_and_qualified_matches() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at) VALUES
+             ('pkg/caller.py', 'h1', 'python', 100, 0),
+             ('pkg/one.py', 'h2', 'python', 100, 0),
+             ('pkg/two.py', 'h3', 'python', 100, 0);
+             INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract) VALUES
+             ('pkg/caller.py::caller', 'func', 'caller', 'pkg.caller', 'pkg/caller.py', 1, 2, 0, 10, 'def caller():', ''),
+             ('pkg/one.py::setup', 'func', 'setup', 'pkg.one.setup', 'pkg/one.py', 1, 2, 0, 10, 'def setup():', ''),
+             ('pkg/one.py::Widget', 'class', 'Widget', 'pkg.one.Widget', 'pkg/one.py', 3, 4, 0, 10, 'class Widget:', ''),
+             ('pkg/one.py::Widget.run', 'func', 'run', 'pkg.one.Widget.run', 'pkg/one.py', 5, 6, 0, 10, 'def run(self):', ''),
+             ('pkg/one.py::duplicate', 'func', 'duplicate', 'pkg.one.duplicate', 'pkg/one.py', 7, 8, 0, 10, 'def duplicate():', ''),
+             ('pkg/two.py::duplicate', 'func', 'duplicate', 'pkg.two.duplicate', 'pkg/two.py', 1, 2, 0, 10, 'def duplicate():', '');",
+        )
+        .unwrap();
+
+        let call_nodes = CallNodeIndex::load(&conn).unwrap();
+        assert_eq!(
+            find_same_package_unique(&call_nodes, "pkg/caller.py", "setup", false),
+            Some("pkg/one.py::setup".to_string())
+        );
+        assert_eq!(
+            find_same_package_unique(&call_nodes, "pkg/caller.py", "Widget.run", true),
+            Some("pkg/one.py::Widget.run".to_string())
+        );
+        assert_eq!(
+            find_global_unique(&call_nodes, "setup"),
+            Some("pkg/one.py::setup".to_string())
+        );
+        assert_eq!(find_global_unique(&call_nodes, "duplicate"), None);
+        assert_eq!(
+            find_same_package_unique(&call_nodes, "pkg/caller.py", "duplicate", false),
+            None
+        );
     }
 }

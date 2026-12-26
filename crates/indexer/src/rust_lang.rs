@@ -6,6 +6,7 @@
 use anyhow::Result;
 use graphdb::rows::{ImportRow, NodeRow, ParsedFile, RefRow};
 use lang::{LANGUAGE_RUST, kinds};
+use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 pub fn parse_rust_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
@@ -14,8 +15,10 @@ pub fn parse_rust_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
 
     let mut parsed = ParsedFile::new(file_path, LANGUAGE_RUST, source);
     let Some(tree) = parser.parse(source, None) else {
+        parsed.has_parse_error = true;
         return Ok(parsed);
     };
+    parsed.has_parse_error = tree.root_node().has_error();
 
     // Module qualified name from the file path: src/foo/bar.rs → foo::bar
     let mod_qname = file_path
@@ -26,6 +29,7 @@ pub fn parse_rust_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
     let mut scope_stack: Vec<String> = vec![format!("file::{file_path}")];
     let mut qname_stack: Vec<String> = vec![mod_qname];
     let mut class_stack: Vec<Option<String>> = vec![];
+    let known_types = declared_type_ids(tree.root_node(), source, file_path);
 
     walk_node(
         &mut parsed,
@@ -35,6 +39,7 @@ pub fn parse_rust_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
         &mut scope_stack,
         &mut qname_stack,
         &mut class_stack,
+        &known_types,
     )?;
 
     Ok(parsed)
@@ -49,6 +54,7 @@ fn walk_node(
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
     class_stack: &mut Vec<Option<String>>,
+    known_types: &HashSet<String>,
 ) -> Result<()> {
     match node.kind() {
         // struct / enum / trait → class
@@ -63,7 +69,7 @@ fn walk_node(
                 qname_stack.push(name.clone());
                 class_stack.push(Some(name));
 
-                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack)?;
+                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
 
                 class_stack.pop();
                 qname_stack.pop();
@@ -74,15 +80,29 @@ fn walk_node(
 
         // impl blocks are scopes for methods, not named nodes themselves.
         "impl_item" => {
-            let type_name = node
+            let impl_type = node
                 .child_by_field_name("type")
                 .map(|n| node_text(n, source))
                 .unwrap_or_else(|| "impl".to_string());
+            let type_name = rust_type_name(&impl_type);
+            if let Some(trait_node) = node.child_by_field_name("trait") {
+                let trait_name = rust_type_name(&node_text(trait_node, source));
+                let target_id = format!("{file_path}::{type_name}");
+                if !trait_name.is_empty() && known_types.contains(&target_id) {
+                    parsed.push_ref(RefRow {
+                        src_id: target_id,
+                        raw_symbol: trait_name,
+                        kind: kinds::REF_INHERITS,
+                        line: node.start_position().row as i64 + 1,
+                        enclosing_class: None,
+                    });
+                }
+            }
             scope_stack.push(format!("{file_path}::{type_name}"));
             qname_stack.push(type_name.clone());
             class_stack.push(Some(type_name));
 
-            recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack)?;
+            recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
 
             class_stack.pop();
             qname_stack.pop();
@@ -107,7 +127,7 @@ fn walk_node(
                 qname_stack.push(name);
                 class_stack.push(None);
 
-                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack)?;
+                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
 
                 class_stack.pop();
                 qname_stack.pop();
@@ -183,7 +203,7 @@ fn walk_node(
         _ => {}
     }
 
-    recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack)
+    recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,10 +215,11 @@ fn recurse(
     scope_stack: &mut Vec<String>,
     qname_stack: &mut Vec<String>,
     class_stack: &mut Vec<Option<String>>,
+    known_types: &HashSet<String>,
 ) -> Result<()> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack)?;
+        walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
     }
     Ok(())
 }
@@ -227,6 +248,37 @@ fn node_row(
 
 fn node_text(node: Node, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or("").to_string()
+}
+
+fn rust_type_name(type_text: &str) -> String {
+    type_text
+        .split('<')
+        .next()
+        .unwrap_or(type_text)
+        .trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn declared_type_ids(root: Node, source: &[u8], file_path: &str) -> HashSet<String> {
+    fn visit(node: Node, source: &[u8], file_path: &str, ids: &mut HashSet<String>) {
+        if matches!(node.kind(), "struct_item" | "enum_item" | "trait_item") {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                ids.insert(format!("{file_path}::{}", node_text(name_node, source)));
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            visit(child, source, file_path, ids);
+        }
+    }
+
+    let mut ids = HashSet::new();
+    visit(root, source, file_path, &mut ids);
+    ids
 }
 
 fn first_line(node: Node, source: &[u8]) -> String {
@@ -261,4 +313,43 @@ fn extract_doc_comment(node: Node, source: &[u8]) -> String {
         }
     }
     result.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_trait_implementations_emit_inheritance_refs() {
+        let source = b"
+impl Displayable for Widget {}
+trait Displayable {}
+struct Widget;
+";
+        let parsed = parse_rust_file("src/widget.rs", source).unwrap();
+        let implementation = parsed
+            .refs()
+            .iter()
+            .find(|reference| reference.kind == kinds::REF_INHERITS)
+            .expect("trait implementation should emit an inheritance ref");
+
+        assert_eq!(implementation.src_id, "src/widget.rs::Widget");
+        assert_eq!(implementation.raw_symbol, "Displayable");
+        assert_eq!(implementation.line, 2);
+    }
+
+    #[test]
+    fn rust_inherent_impl_does_not_emit_inheritance_ref() {
+        let parsed = parse_rust_file(
+            "src/widget.rs",
+            b"struct Widget;\nimpl Widget { fn draw(&self) {} }\n",
+        )
+        .unwrap();
+        assert!(
+            parsed
+                .refs()
+                .iter()
+                .all(|reference| reference.kind != kinds::REF_INHERITS)
+        );
+    }
 }

@@ -10,10 +10,14 @@ members = [
     "crates/mcp",
 ]
 
+[workspace.package]
+license = "Apache-2.0"
+
 [package]
 name = "verigraph"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -21,6 +25,7 @@ clap.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+lang = { path = "crates/lang" }
 indexer = { path = "crates/indexer" }
 resolver = { path = "crates/resolver" }
 slicer = { path = "crates/slicer" }

@@ -9,7 +9,7 @@ use rusqlite::{Connection, Result};
 /// Core graph tables in dependency-safe order. Anything that must enumerate
 /// "all tables" (clean-database detection, migrations) iterates this list.
 pub const TABLES: &[&str] = &[
-    "files", "nodes", "imports", "edges", "unresolved_refs", "kb_fts",
+    "files", "nodes", "imports", "edges", "edge_call_sites", "unresolved_refs", "kb_fts",
     "asset_refs", "skipped_files",
 ];
 
@@ -32,6 +32,7 @@ pub const SECONDARY_INDEXES: &[IndexSpec] = &[
     // index-only scans — no bounce back to the edges heap for kind/dst.
     IndexSpec { name: "idx_edges_src_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_src_cover ON edges(src_id, kind, dst_id, is_semantic)" },
     IndexSpec { name: "idx_edges_dst_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_dst_cover ON edges(dst_id, kind, src_id, is_semantic)" },
+    IndexSpec { name: "idx_call_sites_src", table: "edge_call_sites", create_sql: "CREATE INDEX IF NOT EXISTS idx_call_sites_src ON edge_call_sites(src_id, call_line)" },
     IndexSpec { name: "idx_unresolved_file", table: "unresolved_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)" },
     IndexSpec { name: "idx_asset_refs_src", table: "asset_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file)" },
 ];
@@ -124,6 +125,19 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             PRIMARY KEY (src_id, dst_id, kind)
         );
 
+        -- Keep the graph-level edge unique while retaining each resolved call
+        -- site as separate evidence for tools that need source locations.
+        CREATE TABLE IF NOT EXISTS edge_call_sites (
+            src_id    TEXT NOT NULL,
+            dst_id    TEXT NOT NULL,
+            kind      TEXT NOT NULL,
+            call_line INTEGER NOT NULL,
+            call_expr TEXT NOT NULL,
+            PRIMARY KEY (src_id, dst_id, kind, call_line, call_expr),
+            FOREIGN KEY (src_id, dst_id, kind)
+                REFERENCES edges(src_id, dst_id, kind) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS unresolved_refs (
             src_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
             raw_symbol      TEXT NOT NULL,
@@ -190,6 +204,25 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_edges_semantic ON edges(is_semantic, kind);",
         )?;
     }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS edge_call_sites (
+            src_id    TEXT NOT NULL,
+            dst_id    TEXT NOT NULL,
+            kind      TEXT NOT NULL,
+            call_line INTEGER NOT NULL,
+            call_expr TEXT NOT NULL,
+            PRIMARY KEY (src_id, dst_id, kind, call_line, call_expr),
+            FOREIGN KEY (src_id, dst_id, kind)
+                REFERENCES edges(src_id, dst_id, kind) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO edge_call_sites
+            (src_id, dst_id, kind, call_line, call_expr)
+        SELECT src_id, dst_id, kind, call_line, COALESCE(call_expr, '')
+        FROM edges
+        WHERE kind = 'calls' AND call_line IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_call_sites_src
+            ON edge_call_sites(src_id, call_line);",
+    )?;
     let has_asset_detail: bool = conn
         .prepare("SELECT 1 FROM pragma_table_info('asset_refs') WHERE name = 'detail'")?
         .exists([])?;

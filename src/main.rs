@@ -5,6 +5,8 @@ use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 
+const DEFAULT_DB_PATH: &str = "verigraph.db";
+
 #[derive(Parser)]
 #[command(name = "verigraph", about = "Local-first Rust Code Graph MCP")]
 struct Cli {
@@ -19,7 +21,7 @@ enum Commands {
         /// Path to the repository root
         repo: PathBuf,
         /// Path to the output SQLite database
-        #[arg(long, default_value = "verigraph.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
         /// Optional SCIP index file (.scip) for Tier 2 fallback resolution
         #[arg(long)]
@@ -28,7 +30,7 @@ enum Commands {
     /// Export resolved edges to canonical JSON for PipesHub B1 evaluation
     ExportBench {
         /// Path to the SQLite database
-        #[arg(long, default_value = "requests.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
         /// Path to the output JSON file
         #[arg(long, default_value = "results/requests_edges.json")]
@@ -37,13 +39,13 @@ enum Commands {
     /// Print node/edge counts from an indexed database
     Stats {
         /// Path to the SQLite database
-        #[arg(long, default_value = "verigraph.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
     },
     /// Start the Verigraph MCP server over stdio
     Serve {
         /// Path to the SQLite database
-        #[arg(long, default_value = "requests.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
         /// Path to the repository root (for L2 byte-span slicing and verification)
         #[arg(long)]
@@ -63,7 +65,7 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = "requests.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
     },
     /// Slice a token-budgeted subgraph context around a symbol node
@@ -74,13 +76,16 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = "verigraph.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
         /// Token budget
-        #[arg(long, default_value_t = 1200)]
+        #[arg(
+            long,
+            default_value_t = lang::tuning::DEFAULT_SLICE_BUDGET
+        )]
         budget: usize,
         /// Max BFS hop distance
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = lang::tuning::DEFAULT_SLICE_HOPS)]
         hops: usize,
         /// Output JSON instead of Markdown
         #[arg(long)]
@@ -95,7 +100,7 @@ enum Commands {
     #[cfg(any(feature = "embeddings", feature = "fastembed"))]
     Embeddings {
         /// Path to the SQLite database
-        #[arg(long, default_value = "verigraph.db")]
+        #[arg(long, default_value = DEFAULT_DB_PATH)]
         db: PathBuf,
         /// Embedding backend: "fastembed" or "ollama"
         #[arg(long)]
@@ -248,6 +253,40 @@ fn main() -> Result<()> {
             if let Some(parent) = db.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
+                }
+
+                #[cfg(test)]
+                mod tests {
+                    use super::{Cli, Commands, DEFAULT_DB_PATH};
+                    use std::path::PathBuf;
+
+                    #[test]
+                    fn database_command_defaults_are_consistent() {
+                        let commands: &[&[&str]] = &[
+                            &["verigraph", "index", "."],
+                            &["verigraph", "export-bench"],
+                            &["verigraph", "stats"],
+                            &["verigraph", "serve", "--repo", "."],
+                            &["verigraph", "verify", "src/main.py", "--repo", "."],
+                            &["verigraph", "slice", "src/main.py::main", "--repo", "."],
+                        ];
+
+                        for args in commands {
+                            let cli = Cli::try_parse_from(*args).unwrap();
+                            let db = match cli.command {
+                                Commands::Index { db, .. }
+                                | Commands::ExportBench { db, .. }
+                                | Commands::Stats { db }
+                                | Commands::Serve { db, .. }
+                                | Commands::Verify { db, .. }
+                                | Commands::Slice { db, .. } => db,
+                                Commands::Init { .. } => unreachable!("not included in database defaults"),
+                                #[cfg(any(feature = "embeddings", feature = "fastembed"))]
+                                Commands::Embeddings { db, .. } => db,
+                            };
+                            assert_eq!(db, PathBuf::from(DEFAULT_DB_PATH), "args: {args:?}");
+                        }
+                    }
                 }
             }
 

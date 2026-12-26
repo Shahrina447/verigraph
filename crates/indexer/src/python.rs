@@ -13,11 +13,12 @@ pub fn parse_python_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
 
-    let Some(tree) = parser.parse(source, None) else {
-        return Ok(ParsedFile::new(file_path, LANGUAGE_PYTHON, source));
-    };
-
     let mut parsed = ParsedFile::new(file_path, LANGUAGE_PYTHON, source);
+    let Some(tree) = parser.parse(source, None) else {
+        parsed.has_parse_error = true;
+        return Ok(parsed);
+    };
+    parsed.has_parse_error = tree.root_node().has_error();
 
     // scope_stack — node IDs: "file::path", "path::Class", "path::Class.method"
     // qname_stack  — dotted names: "src.mod", "src.mod.Class", "… .method"
