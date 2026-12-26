@@ -71,15 +71,14 @@ impl CallNodeIndex {
         for row in rows {
             let (id, kind, name, qualified_name, file_path) = row?;
             by_file_name.insert((file_path.clone(), name.clone()), id.clone());
-            if kind == "func" {
-                if let Some((_, scoped_name)) = id.split_once("::")
+            if kind == "func"
+                && let Some((_, scoped_name)) = id.split_once("::")
                     && let Some((class_name, _)) = scoped_name
                         .rsplit_once('.')
                 {
                     by_class_name
                         .insert((format!("{file_path}::{class_name}"), name.clone()), id.clone());
                 }
-            }
 
             insert_unique(&mut global_by_name, name.clone(), &id);
             if let Some((pkg_dir, _)) = file_path.rsplit_once('/')
@@ -240,7 +239,7 @@ pub fn resolve_edges_with_repo(
 
     for (src_id, raw_symbol, file_path) in inherits {
         let inherits_head = raw_symbol
-            .split(|c: char| matches!(c, '.' | ':' | '/'))
+            .split(['.', ':', '/'])
             .next()
             .unwrap_or("");
         if lang::external::is_external_module(inherits_head) {
@@ -300,7 +299,7 @@ pub fn resolve_edges_with_repo(
 
         let normalized_symbol = raw_symbol.replace("->", ".");
         let call_head: String = normalized_symbol
-            .split(|c: char| matches!(c, '.' | ':' | '/' | ' '))
+            .split(['.', ':', '/', ' '])
             .next()
             .unwrap_or("")
             .trim_end_matches("()")
@@ -329,13 +328,15 @@ pub fn resolve_edges_with_repo(
         if let Some(dst_id) = target {
             db_rows::insert_edge(
                 conn,
-                &src_id,
-                &dst_id,
-                kinds::EDGE_CALLS,
-                Some(line),
-                Some(&raw_symbol),
-                kinds::CONF_AST_SCOPE,
-                kinds::TIER_AST_SCOPE,
+                db_rows::EdgeInput {
+                    src_id: &src_id,
+                    dst_id: &dst_id,
+                    kind: kinds::EDGE_CALLS,
+                    call_line: Some(line),
+                    call_expr: Some(&raw_symbol),
+                    confidence: kinds::CONF_AST_SCOPE,
+                    source_tier: kinds::TIER_AST_SCOPE,
+                },
             )?;
             stats.resolved_calls += 1;
         } else {
@@ -437,11 +438,10 @@ fn resolve_call(
 
     // Bare call: enclosing class method, then module-level symbol, then imports,
     // then same-package unique match, then global unique-or-drop.
-    if let Some(class_name) = enclosing_class {
-        if let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
+    if let Some(class_name) = enclosing_class
+        && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
             return Ok(Some(id));
         }
-    }
     if let Some(id) = call_nodes.find(file_path, head) {
         return Ok(Some(id));
     }
@@ -685,13 +685,12 @@ fn find_imported_target(
                     {
                         return Ok(Some(id));
                     }
-                } else if module_path == head {
-                    if let Some(id) =
+                } else if module_path == head
+                    && let Some(id) =
                         resolve_module_symbol(conn, index, file_path, &module_path, None, 0)?
                     {
                         return Ok(Some(id));
                     }
-                }
             }
         }
     }
@@ -740,7 +739,7 @@ fn resolve_module_symbol(
                         let class_node = find_node(conn, &format!("{cand}::{class_part}"))
                             .ok()
                             .flatten()
-                            .or_else(|| {
+                            .or({
                                 // Also check via barrel wildcard below
                                 None
                             });

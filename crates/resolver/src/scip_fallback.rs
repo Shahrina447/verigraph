@@ -186,13 +186,15 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
 
         db_rows::insert_edge(
             &tx,
-            &src_id,
-            &dst_id,
-            kind.as_str(),
-            Some(line),
-            Some(raw_symbol.as_str()),
-            kinds::CONF_SCIP,
-            kinds::TIER_SCIP,
+            db_rows::EdgeInput {
+                src_id: &src_id,
+                dst_id: &dst_id,
+                kind: kind.as_str(),
+                call_line: Some(line),
+                call_expr: Some(raw_symbol.as_str()),
+                confidence: kinds::CONF_SCIP,
+                source_tier: kinds::TIER_SCIP,
+            },
         )?;
         if kind == kinds::REF_CALLS {
             stats.scip_resolved_calls += 1;
@@ -230,13 +232,15 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
         db_rows::mark_import_resolved(&tx, import_id, &dst_id)?;
         db_rows::insert_edge(
             &tx,
-            &src_file_node,
-            &dst_id,
-            kinds::EDGE_SYMBOL_IMPORT,
-            Some(line),
-            symbol_name.as_deref(),
-            kinds::CONF_SCIP,
-            kinds::TIER_SCIP,
+            db_rows::EdgeInput {
+                src_id: &src_file_node,
+                dst_id: &dst_id,
+                kind: kinds::EDGE_SYMBOL_IMPORT,
+                call_line: Some(line),
+                call_expr: symbol_name.as_deref(),
+                confidence: kinds::CONF_SCIP,
+                source_tier: kinds::TIER_SCIP,
+            },
         )?;
         stats.scip_resolved_imports += 1;
     }
@@ -279,15 +283,14 @@ fn pick_matching_occ(occs: &[ScipRefOcc], src_id: &str, raw_symbol: &str) -> Opt
         .trim_end_matches("()");
 
     // Prefer an occurrence whose SCIP symbol contains the tail identifier and isn't a self-loop
-    if !tail.is_empty() {
-        if let Some(m) = occs
+    if !tail.is_empty()
+        && let Some(m) = occs
             .iter()
             .filter(|o| o.dst_node_id != src_id && symbol_has_identifier(&o.symbol, tail))
             .min_by_key(|o| o.col)
         {
             return Some(m.dst_node_id.clone());
         }
-    }
 
     None
 }
@@ -297,10 +300,10 @@ fn symbol_has_identifier(symbol: &str, identifier: &str) -> bool {
         return false;
     }
 
-    let descriptor = symbol.trim_end_matches(|c| matches!(c, '.' | '#'));
+    let descriptor = symbol.trim_end_matches(['.', '#']);
     let descriptor = descriptor.strip_suffix("()").unwrap_or(descriptor);
     descriptor
-        .rsplit(|c: char| matches!(c, '.' | '#' | '/' | ':'))
+        .rsplit(['.', '#', '/', ':'])
         .next()
         == Some(identifier)
 }
@@ -395,8 +398,8 @@ mod tests {
             dst_node_id: "django/apps/config.py::AppConfig".to_string(),
         };
 
-        assert!(pick_matching_occ(&[occurrence.clone()], "caller", "issubclass").is_none());
-        assert!(pick_matching_occ(&[occurrence.clone()], "caller", "Config").is_none());
+        assert!(pick_matching_occ(std::slice::from_ref(&occurrence), "caller", "issubclass").is_none());
+        assert!(pick_matching_occ(std::slice::from_ref(&occurrence), "caller", "Config").is_none());
 
         let exact_occurrence = ScipRefOcc {
             symbol: "scip-python python pkg 1.0 django/apps/registry.py::AppRegistry.check_models_ready()."

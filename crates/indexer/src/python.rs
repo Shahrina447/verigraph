@@ -98,8 +98,8 @@ fn walk_node(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !decorator_text.is_empty() {
-                if let Some(src_id) = scope_stack.last() {
+            if !decorator_text.is_empty()
+                && let Some(src_id) = scope_stack.last() {
                     parsed.push_ref(RefRow {
                         src_id: src_id.clone(),
                         raw_symbol: decorator_text,
@@ -108,7 +108,6 @@ fn walk_node(
                         enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
                     });
                 }
-            }
             return Ok(());
         }
 
@@ -218,16 +217,14 @@ fn walk_node(
             if let (Some(left), Some(right)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
-            ) {
-                if left.kind() == "identifier" && right.kind() == "call" {
-                    if let Some(ctor_node) = right.child_by_field_name("function") {
+            )
+                && left.kind() == "identifier" && right.kind() == "call"
+                    && let Some(ctor_node) = right.child_by_field_name("function") {
                         let ctor = node_text(ctor_node, source);
                         if let Some(scope) = bindings_stack.last_mut() {
                             binding::record_constructor(scope, &node_text(left, source), &ctor);
                         }
                     }
-                }
-            }
         }
 
         // Call sites → unresolved refs for the resolver.
@@ -348,16 +345,14 @@ fn extract_docstring(node: Node, source: &[u8]) -> String {
     let Some(first_stmt) = body.named_child(0) else {
         return String::new();
     };
-    if first_stmt.kind() == "expression_statement" {
-        if let Some(expr) = first_stmt.named_child(0) {
-            if expr.kind() == "string" {
+    if first_stmt.kind() == "expression_statement"
+        && let Some(expr) = first_stmt.named_child(0)
+            && expr.kind() == "string" {
                 return node_text(expr, source)
-                    .trim_start_matches(|c| matches!(c, 'r' | 'b' | 'f' | 'u'))
+                    .trim_start_matches(['r', 'b', 'f', 'u'])
                     .trim_matches(|c| c == '"' || c == '\'')
                     .trim()
                     .to_string();
             }
-        }
-    }
     String::new()
 }

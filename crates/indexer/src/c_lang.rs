@@ -126,15 +126,15 @@ fn walk_node(
         "initializer_list" => {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                if child.kind() == "initializer_pair" {
-                    if let Some(val) = child.child_by_field_name("value") {
+                if child.kind() == "initializer_pair"
+                    && let Some(val) = child.child_by_field_name("value") {
                         let sym = node_text(val, source);
                         let bare = sym
                             .trim_start_matches("(void *)")
                             .trim_start_matches("(void*)")
                             .trim();
-                        if !bare.is_empty() && bare.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
-                            if let Some(src_id) = scope_stack.last() {
+                        if !bare.is_empty() && bare.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && let Some(src_id) = scope_stack.last() {
                                 parsed.push_ref(RefRow {
                                     src_id: src_id.clone(),
                                     raw_symbol: bare.to_string(),
@@ -143,9 +143,7 @@ fn walk_node(
                                     enclosing_class: None,
                                 });
                             }
-                        }
                     }
-                }
             }
             return walk_children(parsed, node, source, file_path, scope_stack);
         }

@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_DB_PATH: &str = "verigraph.db";
 
@@ -148,6 +148,33 @@ struct BenchEdge {
     source_tier: String,
 }
 
+fn write_mcp_config(path: &Path, collection_key: &str, server_entry: serde_json::Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut config = if path.exists() {
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path)?)?
+    } else {
+        serde_json::json!({})
+    };
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("MCP config at {} must be a JSON object", path.display()))?;
+    let servers = root
+        .entry(collection_key.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let servers = servers.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "MCP config field '{collection_key}' at {} must be a JSON object",
+            path.display()
+        )
+    })?;
+    servers.insert("verigraph".to_string(), server_entry);
+    fs::write(path, serde_json::to_string_pretty(&config)?)?;
+    Ok(())
+}
+
 fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Result<()> {
     let repo_abs = fs::canonicalize(&repo)?;
     let repo_name = repo_abs
@@ -164,11 +191,10 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
             dir.join(format!("{repo_name}.db"))
         }
     };
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-    }
 
     println!(
         "Indexing {} -> {} ...",
@@ -197,7 +223,7 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     });
     let config_json = serde_json::json!({
         "mcpServers": {
-            "verigraph": server_entry
+            "verigraph": server_entry.clone()
         }
     });
     let pretty = serde_json::to_string_pretty(&config_json)?;
@@ -205,23 +231,12 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     match write.as_deref() {
         Some("cursor") => {
             let target = repo_abs.join(".cursor/mcp.json");
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target, &pretty)?;
+            write_mcp_config(&target, "mcpServers", server_entry)?;
             println!("Wrote Cursor MCP config to {}", target.display());
         }
         Some("vscode") => {
             let target = repo_abs.join(".vscode/mcp.json");
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let vscode_json = serde_json::json!({
-                "servers": {
-                    "verigraph": server_entry
-                }
-            });
-            fs::write(&target, serde_json::to_string_pretty(&vscode_json)?)?;
+            write_mcp_config(&target, "servers", server_entry)?;
             println!("Wrote VS Code MCP config to {}", target.display());
         }
         Some(other) => {
@@ -250,45 +265,10 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
         Commands::Index { repo, db, scip } => {
-            if let Some(parent) = db.parent() {
-                if !parent.as_os_str().is_empty() {
+            if let Some(parent) = db.parent()
+                && !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
-
-                #[cfg(test)]
-                mod tests {
-                    use super::{Cli, Commands, DEFAULT_DB_PATH};
-                    use std::path::PathBuf;
-
-                    #[test]
-                    fn database_command_defaults_are_consistent() {
-                        let commands: &[&[&str]] = &[
-                            &["verigraph", "index", "."],
-                            &["verigraph", "export-bench"],
-                            &["verigraph", "stats"],
-                            &["verigraph", "serve", "--repo", "."],
-                            &["verigraph", "verify", "src/main.py", "--repo", "."],
-                            &["verigraph", "slice", "src/main.py::main", "--repo", "."],
-                        ];
-
-                        for args in commands {
-                            let cli = Cli::try_parse_from(*args).unwrap();
-                            let db = match cli.command {
-                                Commands::Index { db, .. }
-                                | Commands::ExportBench { db, .. }
-                                | Commands::Stats { db }
-                                | Commands::Serve { db, .. }
-                                | Commands::Verify { db, .. }
-                                | Commands::Slice { db, .. } => db,
-                                Commands::Init { .. } => unreachable!("not included in database defaults"),
-                                #[cfg(any(feature = "embeddings", feature = "fastembed"))]
-                                Commands::Embeddings { db, .. } => db,
-                            };
-                            assert_eq!(db, PathBuf::from(DEFAULT_DB_PATH), "args: {args:?}");
-                        }
-                    }
-                }
-            }
 
             let conn = Connection::open(&db)?;
             indexer::init_schema(&conn)?;
@@ -374,11 +354,10 @@ fn main() -> Result<()> {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            if let Some(parent) = out.parent() {
-                if !parent.as_os_str().is_empty() {
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
-            }
 
             let json = serde_json::to_string_pretty(&edges)?;
             fs::write(&out, json)?;
@@ -528,4 +507,74 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use super::write_mcp_config;
+    use clap::Parser;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn database_command_defaults_are_consistent() {
+        let commands: &[&[&str]] = &[
+            &["verigraph", "index", "."],
+            &["verigraph", "export-bench"],
+            &["verigraph", "stats"],
+            &["verigraph", "serve", "--repo", "."],
+            &["verigraph", "verify", "src/main.py", "--repo", "."],
+            &["verigraph", "slice", "src/main.py::main", "--repo", "."],
+        ];
+
+        for args in commands {
+            let cli = super::Cli::try_parse_from(*args).unwrap();
+            let db = match cli.command {
+                super::Commands::Index { db, .. }
+                | super::Commands::ExportBench { db, .. }
+                | super::Commands::Stats { db }
+                | super::Commands::Serve { db, .. }
+                | super::Commands::Verify { db, .. }
+                | super::Commands::Slice { db, .. } => db,
+                super::Commands::Init { .. } => {
+                    unreachable!("not included in database defaults")
+                }
+                #[cfg(any(feature = "embeddings", feature = "fastembed"))]
+                super::Commands::Embeddings { db, .. } => db,
+            };
+            assert_eq!(db, PathBuf::from(super::DEFAULT_DB_PATH), "args: {args:?}");
+        }
+    }
+
+    #[test]
+    fn init_config_preserves_other_servers_and_settings() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("verigraph-mcp-config-{unique}"))
+            .join("mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"mcpServers":{"other":{"command":"other"}}, "setting":true}"#,
+        )
+        .unwrap();
+
+        write_mcp_config(
+            &path,
+            "mcpServers",
+            serde_json::json!({"command":"verigraph"}),
+        )
+        .unwrap();
+
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["setting"], true);
+        assert_eq!(config["mcpServers"]["other"]["command"], "other");
+        assert_eq!(config["mcpServers"]["verigraph"]["command"], "verigraph");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }

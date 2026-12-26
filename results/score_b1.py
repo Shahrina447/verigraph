@@ -52,6 +52,16 @@ def file_metadata(path: Path) -> dict:
     }
 
 
+def database_metadata(path: Path) -> dict:
+    result = file_metadata(path)
+    result["sqlite_sidecars"] = {}
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{path}{suffix}")
+        if sidecar.exists():
+            result["sqlite_sidecars"][suffix[1:]] = file_metadata(sidecar)
+    return result
+
+
 def git_metadata(path: Path) -> dict:
     root = path.resolve()
     revision = subprocess.check_output(
@@ -135,7 +145,7 @@ metadata = {
     "inputs": {
         "prediction": file_metadata(pred_path),
         "truth": file_metadata(truth_path),
-        "database": file_metadata(args.db) if args.db else None,
+        "database": database_metadata(args.db) if args.db else None,
         "repository": git_metadata(args.repo) if args.repo else None,
         "binary": file_metadata(args.binary) if args.binary else None,
     },

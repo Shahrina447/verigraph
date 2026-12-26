@@ -106,8 +106,8 @@ fn walk_node(
         "public_field_definition" => {
             let name_node = node.child_by_field_name("name");
             let value_node = node.child_by_field_name("value");
-            if let (Some(nn), Some(vn)) = (name_node, value_node) {
-                if matches!(vn.kind(), "arrow_function" | "function_expression") {
+            if let (Some(nn), Some(vn)) = (name_node, value_node)
+                && matches!(vn.kind(), "arrow_function" | "function_expression") {
                     let method_name = node_text(nn, source);
                     let parent_scope = scope_stack.last().cloned().unwrap_or_default();
                     if !parent_scope.starts_with("file::") {
@@ -129,7 +129,6 @@ fn walk_node(
                         return Ok(());
                     }
                 }
-            }
         }
 
         "interface_declaration" => {
@@ -196,21 +195,19 @@ fn walk_node(
 
                 if let (Some(name_node), Some(value_node)) = (name_node, value_node) {
                     // Receiver inference: const svc = new UserService()
-                    if name_node.kind() == "identifier" && value_node.kind() == "new_expression" {
-                        if let Some(ctor_node) = value_node.child_by_field_name("constructor") {
+                    if name_node.kind() == "identifier" && value_node.kind() == "new_expression"
+                        && let Some(ctor_node) = value_node.child_by_field_name("constructor") {
                             let ctor = node_text(ctor_node, source);
                             let base_ctor = ctor.split('<').next().unwrap_or(&ctor).trim().to_string();
-                            if !base_ctor.is_empty() {
-                                if let Some(scope) = bindings_stack.last_mut() {
+                            if !base_ctor.is_empty()
+                                && let Some(scope) = bindings_stack.last_mut() {
                                     binding::record_constructor(
                                         scope,
                                         &node_text(name_node, source),
                                         &base_ctor,
                                     );
                                 }
-                            }
                         }
-                    }
 
                     if matches!(value_node.kind(), "arrow_function" | "function_expression")
                         && name_node.kind() == "identifier"
@@ -280,8 +277,8 @@ fn walk_node(
                                     // `key: () => {}` or `key: function() {}`
                                     let key_node   = obj_child.child_by_field_name("key");
                                     let val_node   = obj_child.child_by_field_name("value");
-                                    if let (Some(kn), Some(vn)) = (key_node, val_node) {
-                                        if matches!(vn.kind(), "arrow_function" | "function_expression") {
+                                    if let (Some(kn), Some(vn)) = (key_node, val_node)
+                                        && matches!(vn.kind(), "arrow_function" | "function_expression") {
                                             let method_name = node_text(kn, source);
                                             let method_qname = format!("{obj_qname}.{method_name}");
                                             let method_id = format!("{obj_id}.{method_name}");
@@ -297,7 +294,6 @@ fn walk_node(
                                             qname_stack.pop();
                                             scope_stack.pop();
                                         }
-                                    }
                                 }
                                 _ => {
                                     walk_node(parsed, obj_child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
@@ -316,8 +312,8 @@ fn walk_node(
                 // Exported const/let that is NOT a function or object:
                 // `export const PRECISION = 1e-10` → emit as field: node
                 // so IMPORTS edges to `file::foo.ts::field:PRECISION` resolve.
-                if name_node.map(|n| n.kind() == "identifier").unwrap_or(false) {
-                    if let Some(nn) = name_node {
+                if name_node.map(|n| n.kind() == "identifier").unwrap_or(false)
+                    && let Some(nn) = name_node {
                         // Only emit if at module scope (not inside a function)
                         let at_module_scope = scope_stack.last()
                             .map(|s| s.starts_with("file::"))
@@ -329,7 +325,6 @@ fn walk_node(
                             parsed.push_node(node_row(&id, kinds::NODE_FIELD, &name, &qname, child, source));
                         }
                     }
-                }
 
                 walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
             }
@@ -383,8 +378,8 @@ fn walk_node(
                 let name = node_text(node, source);
                 // Skip keywords and very short names (loop vars, `_`, etc.)
                 // and receiver-inference names (already in bindings).
-                if name.len() > 2 && !matches!(name.as_str(), "null" | "true" | "false" | "this" | "undefined") {
-                    if let Some(src_id) = scope_stack.last() {
+                if name.len() > 2 && !matches!(name.as_str(), "null" | "true" | "false" | "this" | "undefined")
+                    && let Some(src_id) = scope_stack.last() {
                         parsed.push_ref(RefRow {
                             src_id: src_id.clone(),
                             raw_symbol: name,
@@ -393,7 +388,6 @@ fn walk_node(
                             enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
                         });
                     }
-                }
             }
         }
 

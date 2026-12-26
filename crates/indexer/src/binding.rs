@@ -18,11 +18,10 @@ pub fn lookup<'a>(stack: &'a BindingStack, name: &str) -> Option<&'a str> {
 /// Rewrite `var.method` (any attribute chain rooted at a bound variable) into
 /// `InferredType.method` so the resolver can target the class-method node.
 pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
-    if let Some((head, tail)) = raw_symbol.split_once('.') {
-        if let Some(ty) = lookup(stack, head) {
+    if let Some((head, tail)) = raw_symbol.split_once('.')
+        && let Some(ty) = lookup(stack, head) {
             return format!("{ty}.{tail}");
         }
-    }
     raw_symbol
 }
 

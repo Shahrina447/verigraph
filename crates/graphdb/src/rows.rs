@@ -368,16 +368,26 @@ pub fn flush_batch(
     Ok(())
 }
 /// `lang::kinds`, including the `is_semantic` flag those kinds imply.
-pub fn insert_edge(
-    conn: &Connection,
-    src_id: &str,
-    dst_id: &str,
-    kind: &str,
-    call_line: Option<i64>,
-    call_expr: Option<&str>,
-    confidence: f64,
-    source_tier: &str,
-) -> Result<()> {
+pub struct EdgeInput<'a> {
+    pub src_id: &'a str,
+    pub dst_id: &'a str,
+    pub kind: &'a str,
+    pub call_line: Option<i64>,
+    pub call_expr: Option<&'a str>,
+    pub confidence: f64,
+    pub source_tier: &'a str,
+}
+
+pub fn insert_edge(conn: &Connection, edge: EdgeInput<'_>) -> Result<()> {
+    let EdgeInput {
+        src_id,
+        dst_id,
+        kind,
+        call_line,
+        call_expr,
+        confidence,
+        source_tier,
+    } = edge;
     // Self-loops carry no traversal information and inflate inbound degree
     // (dead-code detection), so they are never stored.
     if src_id == dst_id {
@@ -394,8 +404,8 @@ pub fn insert_edge(
             source_tier,
             kinds::is_semantic(kind) as i64,
         ])?;
-    if kind == kinds::EDGE_CALLS {
-        if let Some(line) = call_line {
+    if kind == kinds::EDGE_CALLS
+        && let Some(line) = call_line {
             conn.prepare_cached(sql::CALL_SITE_INSERT)?.execute(params![
                 src_id,
                 dst_id,
@@ -404,7 +414,6 @@ pub fn insert_edge(
                 call_expr,
             ])?;
         }
-    }
     Ok(())
 }
 
@@ -473,13 +482,15 @@ mod tests {
         for (line, expression) in [(3, "callee()"), (8, "callee()"), (8, "callee()")] {
             insert_edge(
                 &conn,
-                "src/lib.rs::caller",
-                "src/lib.rs::callee",
-                kinds::EDGE_CALLS,
-                Some(line),
-                Some(expression),
-                kinds::CONF_AST_SCOPE,
-                kinds::TIER_AST_SCOPE,
+                EdgeInput {
+                    src_id: "src/lib.rs::caller",
+                    dst_id: "src/lib.rs::callee",
+                    kind: kinds::EDGE_CALLS,
+                    call_line: Some(line),
+                    call_expr: Some(expression),
+                    confidence: kinds::CONF_AST_SCOPE,
+                    source_tier: kinds::TIER_AST_SCOPE,
+                },
             )
             .unwrap();
         }

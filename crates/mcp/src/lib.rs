@@ -205,11 +205,10 @@ impl VerigraphServer {
             .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
         let mut targets = params.node_ids.unwrap_or_default();
-        if let Some(single) = params.node_id {
-            if !targets.contains(&single) {
+        if let Some(single) = params.node_id
+            && !targets.contains(&single) {
                 targets.insert(0, single);
             }
-        }
         if targets.is_empty() {
             return Err(McpError::invalid_params(
                 "provide node_id or node_ids",
@@ -266,7 +265,11 @@ impl VerigraphServer {
             .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
 
+        #[cfg(any(feature = "embeddings", feature = "fastembed"))]
         let (fts_hits, mut hits) = search_symbol_hits(&conn, &params.query, params.limit)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        #[cfg(not(any(feature = "embeddings", feature = "fastembed")))]
+        let (_, hits) = search_symbol_hits(&conn, &params.query, params.limit)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         #[cfg(any(feature = "embeddings", feature = "fastembed"))]
@@ -813,12 +816,10 @@ fn clear_file_records(conn: &Connection, rel_path: &str) -> Result<()> {
 pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf, watch: bool) -> Result<()> {
     let server = VerigraphServer::new(db_path, repo_root.clone())?;
     let _watcher = if watch {
-        watcher::spawn_watcher(repo_root, Arc::clone(&server.conn))
-            .map_err(|e| {
-                eprintln!("[verigraph-watcher] disabled: {e}");
-                e
-            })
-            .ok()
+        Some(watcher::spawn_watcher(
+            repo_root,
+            Arc::clone(&server.conn),
+        )?)
     } else {
         None
     };

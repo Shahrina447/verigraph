@@ -257,7 +257,7 @@ pub mod external {
             None => trimmed,
         };
         unscoped
-            .split(|c: char| matches!(c, '/' | '.' | ':'))
+            .split(['/', '.', ':'])
             .next()
             .unwrap_or("")
     }

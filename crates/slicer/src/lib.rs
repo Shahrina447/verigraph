@@ -230,11 +230,10 @@ pub fn slice_multi(
             let mut stmt = conn.prepare_cached("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
             let mut files: Vec<String> = Vec::new();
             for tid in target_ids {
-                if let Ok(file_path) = stmt.query_row(params![tid], |r| r.get::<_, String>(0)) {
-                    if !files.contains(&file_path) {
+                if let Ok(file_path) = stmt.query_row(params![tid], |r| r.get::<_, String>(0))
+                    && !files.contains(&file_path) {
                         files.push(file_path);
                     }
-                }
             }
             files
         };

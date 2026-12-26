@@ -181,8 +181,8 @@ fn walk_node(
             if let Some(func_node) = node.child_by_field_name("function") {
                 let raw = node_text(func_node, source);
                 let line = node.start_position().row as i64 + 1;
-                if let Some(src_id) = scope_stack.last() {
-                    if !raw.contains('!') {
+                if let Some(src_id) = scope_stack.last()
+                    && !raw.contains('!') {
                         let enclosing = class_stack
                             .iter()
                             .rev()
@@ -196,7 +196,6 @@ fn walk_node(
                             enclosing_class: enclosing,
                         });
                     }
-                }
             }
         }
 
@@ -265,11 +264,10 @@ fn rust_type_name(type_text: &str) -> String {
 
 fn declared_type_ids(root: Node, source: &[u8], file_path: &str) -> HashSet<String> {
     fn visit(node: Node, source: &[u8], file_path: &str, ids: &mut HashSet<String>) {
-        if matches!(node.kind(), "struct_item" | "enum_item" | "trait_item") {
-            if let Some(name_node) = node.child_by_field_name("name") {
+        if matches!(node.kind(), "struct_item" | "enum_item" | "trait_item")
+            && let Some(name_node) = node.child_by_field_name("name") {
                 ids.insert(format!("{file_path}::{}", node_text(name_node, source)));
             }
-        }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             visit(child, source, file_path, ids);
@@ -303,8 +301,8 @@ fn extract_doc_comment(node: Node, source: &[u8]) -> String {
         }
         if child.kind() == "line_comment" {
             let text = node_text(child, source);
-            if text.starts_with("///") {
-                result.push(text[3..].trim().to_string());
+            if let Some(comment) = text.strip_prefix("///") {
+                result.push(comment.trim().to_string());
             } else {
                 result.clear();
             }

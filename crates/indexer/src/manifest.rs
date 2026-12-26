@@ -180,18 +180,17 @@ fn parse_requirements_txt(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> 
 fn split_requirement(spec: &str) -> (String, Option<String>) {
     let spec = spec.trim();
     let name_end = spec
-        .find(|c: char| matches!(c, '<' | '>' | '=' | '!' | '~' | '[' | ' ' | ';'))
+        .find(['<', '>', '=', '!', '~', '[', ' ', ';'])
         .unwrap_or(spec.len());
     let name = spec[..name_end].trim().trim_matches(',').to_string();
     if name.is_empty() {
         return (String::new(), None);
     }
     let mut rest = spec[name_end..].trim();
-    if rest.starts_with('[') {
-        if let Some(end) = rest.find(']') {
+    if rest.starts_with('[')
+        && let Some(end) = rest.find(']') {
             rest = rest[end + 1..].trim();
         }
-    }
     let rest = rest.trim_matches(',');
     let constraint = (!rest.is_empty()).then(|| rest.to_string());
     (name, constraint)
@@ -200,7 +199,7 @@ fn split_requirement(spec: &str) -> (String, Option<String>) {
 fn extract_egg_name(spec: &str) -> Option<String> {
     let egg = spec.split("#egg=").nth(1)?;
     let name = egg
-        .split(|c: char| matches!(c, '#' | '&' | ' '))
+        .split(['#', '&', ' '])
         .next()
         .unwrap_or("")
         .trim()
@@ -269,7 +268,7 @@ fn parse_dockerfile(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
                 });
             }
         } else if upper.starts_with("ENTRYPOINT ") || upper.starts_with("CMD ") {
-            let command = trimmed.splitn(2, ' ').nth(1).unwrap_or("").trim();
+            let command = trimmed.split_once(' ').map(|x| x.1).unwrap_or("").trim();
             entrypoint(parsed, command, None);
         }
     }

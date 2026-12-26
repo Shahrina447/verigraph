@@ -251,7 +251,7 @@ pub fn database_is_clean(conn: &Connection) -> Result<bool> {
         .map(|table| format!("NOT EXISTS (SELECT 1 FROM {table})"))
         .collect::<Vec<_>>()
         .join(" AND ");
-    Ok(conn.query_row(&format!("SELECT {predicate}"), [], |row| row.get(0))?)
+    conn.query_row(&format!("SELECT {predicate}"), [], |row| row.get(0))
 }
 
 /// Read-path tuning for hot query connections (MCP server, future UI).
@@ -294,4 +294,57 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
 /// in schema terms; the constants live in `lang::kinds`.
 pub fn is_semantic_kind(kind: &str) -> bool {
     kinds::is_semantic(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rows::{EdgeInput, insert_edge};
+
+    #[test]
+    fn migration_backfills_call_site_evidence_from_existing_edges() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('src/lib.rs', 'hash', 'rust', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for id in ["src/lib.rs::caller", "src/lib.rs::callee"] {
+            conn.execute(
+                "INSERT INTO nodes
+                 (id, kind, name, qualified_name, file_path, start_line, end_line,
+                  start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+                 VALUES (?1, 'func', ?1, ?1, 'src/lib.rs', 1, 1, 0, 0, '', '')",
+                [id],
+            )
+            .unwrap();
+        }
+        insert_edge(
+            &conn,
+            EdgeInput {
+                src_id: "src/lib.rs::caller",
+                dst_id: "src/lib.rs::callee",
+                kind: kinds::EDGE_CALLS,
+                call_line: Some(7),
+                call_expr: Some("callee()"),
+                confidence: kinds::CONF_AST_SCOPE,
+                source_tier: kinds::TIER_AST_SCOPE,
+            },
+        )
+        .unwrap();
+
+        conn.execute_batch("DROP TABLE edge_call_sites;").unwrap();
+        migrate_db(&conn).unwrap();
+
+        let (line, expression): (i64, String) = conn
+            .query_row(
+                "SELECT call_line, call_expr FROM edge_call_sites",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((line, expression.as_str()), (7, "callee()"));
+    }
 }

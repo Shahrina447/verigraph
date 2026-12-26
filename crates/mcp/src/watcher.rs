@@ -92,8 +92,8 @@ pub fn spawn_watcher(
                                 Err(_) => continue,
                             };
 
-                            if let Ok(db) = conn.lock() {
-                                if abs_path.exists() {
+                            match conn.lock() {
+                                Ok(db) if abs_path.exists() => {
                                     match crate::reindex_single_file(&db, &watch_root, &rel_path) {
                                         Ok(true) => {
                                             eprintln!("[verigraph-watcher] reindexed {rel_path}");
@@ -107,11 +107,17 @@ pub fn spawn_watcher(
                                             );
                                         }
                                     }
-                                } else if let Err(e) =
-                                    crate::remove_deleted_file(&db, &rel_path)
-                                {
+                                }
+                                Ok(db) => {
+                                    if let Err(e) = crate::remove_deleted_file(&db, &rel_path) {
+                                        eprintln!(
+                                            "[verigraph-watcher] failed to remove {rel_path}: {e}"
+                                        );
+                                    }
+                                }
+                                Err(error) => {
                                     eprintln!(
-                                        "[verigraph-watcher] failed to remove {rel_path}: {e}"
+                                        "[verigraph-watcher] database lock poisoned while processing {rel_path}: {error}"
                                     );
                                 }
                             }

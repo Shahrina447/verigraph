@@ -190,8 +190,8 @@ fn collect_definitions(
 ) {
     match node.kind() {
         "class_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                if let Ok(class_name) = name_node.utf8_text(src) {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(class_name) = name_node.utf8_text(src) {
                     let sig = first_line(node, src);
                     out.insert(class_name.to_string(), sig);
                     if let Some(body) = node.child_by_field_name("body") {
@@ -202,11 +202,10 @@ fn collect_definitions(
                     }
                     return;
                 }
-            }
         }
         "function_definition" | "async_function_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                if let Ok(fn_name) = name_node.utf8_text(src) {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(fn_name) = name_node.utf8_text(src) {
                     let sig = first_line(node, src);
                     if let Some(cls) = enclosing_class {
                         out.insert(format!("{}.{}", cls, fn_name), sig);
@@ -214,7 +213,6 @@ fn collect_definitions(
                         out.insert(fn_name.to_string(), sig);
                     }
                 }
-            }
         }
         "decorated_definition" => {
             if let Some(def) = node.child_by_field_name("definition") {

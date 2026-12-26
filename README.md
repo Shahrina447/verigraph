@@ -114,9 +114,9 @@ Edges store a kind, confidence, source tier, and semantic flag. The semantic edg
 
 ### Incremental behavior and file removal
 
-`index` re-parses files whose content hash changed and skips edge resolution when no files changed. A full repository index does not currently remove database rows for source files deleted since the previous index. When `serve --watch` is active, deletion events are handled by the watcher; without the watcher, deleted files can remain in the graph until removed by another mechanism.
+`index` re-parses files whose content hash changed, removes stale rows for files that were deleted or are no longer indexable, and skips edge resolution when no files changed.
 
-The watcher monitors supported source extensions and handled manifests, debounces filesystem events, reindexes changed files, and clears rows for removed files. It is intended for local development and does not provide a durable filesystem event log.
+The watcher monitors supported source extensions and handled manifests, debounces filesystem events, reindexes changed files, and refreshes graph resolution after removals. It is intended for local development and does not provide a durable filesystem event log. If the operating system cannot allocate file watches, `serve --watch` reports an error instead of starting without watch support.
 
 ## Context slicing
 
@@ -167,7 +167,7 @@ cargo test --workspace
 
 The repository's evaluation scripts and recorded outputs are under `results/`. Benchmark numbers depend on the repository snapshot, machine, enabled features, and database state; regenerate them before treating old result files as current performance claims. This README does not publish fixed indexing or retrieval scores.
 
-`results/score_b1.py` writes a `.metadata.json` sidecar for every B1 score. It records prediction/truth checksums, scoring metrics, platform/Python, and the Verigraph source revision. Supply `--repo`, `--db`, `--binary`, and `--features` to record the input repository revision, database checksum, executable checksum, and build features:
+`results/score_b1.py` writes a `.metadata.json` sidecar for every B1 score. It records prediction/truth checksums, scoring metrics, platform/Python, and the Verigraph source revision. Supply `--repo`, `--db`, `--binary`, and `--features` to record the input repository revision, database and available SQLite WAL/SHM checksums, executable checksum, and build features:
 
 ```sh
 python3 results/score_b1.py results/requests.edges.jsonl \
@@ -182,7 +182,6 @@ python3 results/score_b1.py results/requests.edges.jsonl \
 
 - Static analysis cannot reliably resolve all dynamic, reflective, generated, or runtime-dependent behavior.
 - `verify` and `verigraph_verify_file` currently support Python only.
-- A full reindex does not reconcile deleted files unless watcher cleanup or another deletion path is used.
 - Token budgets use a byte-based heuristic unless built with `exact-tokens`.
 - No HTTP API or working browser graph application is currently implemented; the `ui/` directory is a prototype.
 - Dead-code and hotspot output depends on graph completeness and should guide investigation rather than be treated as authoritative.

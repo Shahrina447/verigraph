@@ -17,7 +17,6 @@ pub use graphdb::schema::{init_db as init_schema, migrate_db};
 use anyhow::{anyhow, Result};
 use graphdb::rows::ParsedFile;
 use ignore::WalkBuilder;
-use lang;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::Path;
@@ -859,6 +858,60 @@ render(<Card title=\"x\" />);
     }
 
     #[test]
+    fn audit_single_file_reindex_removes_rows_when_file_becomes_skipped() {
+        let root = local_test_root("single-file-skips");
+        fs::write(root.join("change.py"), b"def old_symbol():\n    return 1\n").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        assert!(index_file(&conn, &root, "change.py", 1).unwrap());
+
+        fs::write(root.join("change.py"), b"\0binary").unwrap();
+        assert!(!index_file(&conn, &root, "change.py", 2).unwrap());
+        let file_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        let graph_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE file_path = 'change.py'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((file_rows, graph_rows), (0, 0));
+        let reason: String = conn
+            .query_row(
+                "SELECT reason FROM skipped_files WHERE file_path = 'change.py'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "binary");
+
+        fs::write(root.join("change.py"), b"def new_symbol():\n    return 2\n").unwrap();
+        assert!(index_file(&conn, &root, "change.py", 3).unwrap());
+        fs::write(
+            root.join("change.py"),
+            vec![b'x'; lang::MAX_FILE_BYTES + 1],
+        )
+        .unwrap();
+        assert!(!index_file(&conn, &root, "change.py", 4).unwrap());
+        let file_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(file_rows, 0);
+        let reason: String = conn
+            .query_row(
+                "SELECT reason FROM skipped_files WHERE file_path = 'change.py'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "too_large");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn audit_tree_sitter_parse_errors_are_persisted_consistently() {
         let root = local_test_root("parse-errors");
         let malformed = [
@@ -892,6 +945,23 @@ render(<Card title=\"x\" />);
             )
             .unwrap();
         assert_eq!(serial_error, 1);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn audit_parallel_manifest_errors_are_returned_and_restore_connection_state() {
+        let root = local_test_root("manifest-errors");
+        fs::write(root.join("Cargo.toml"), b"[dependencies\nserde = \"1\"").unwrap();
+        fs::write(root.join("helper.py"), b"def helper():\n    return 1\n").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        assert!(index_repository(&conn, &root).is_err());
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
 
         fs::remove_dir_all(&root).unwrap();
     }
