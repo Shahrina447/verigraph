@@ -76,6 +76,7 @@ Both commands resolve the same default cache database from the repository path. 
 | `slice NODE_ID --repo PATH [--db PATH] [--budget N] [--hops N] [--json] [--include-configs]` | Print a token-budgeted graph context slice as Markdown or JSON. |
 | `verify FILE --repo PATH [--db PATH]` | Run the Python-only post-edit verification against the indexed state. |
 | `stats [--repo PATH] [--db PATH]` | Print file, node, edge, import, unresolved-reference, asset, and kind counts for the repository (default `.`). |
+| `count-tokens INPUT` | Count `cl100k_base` tokens in a text file; requires a build with `--features exact-tokens`. |
 | `export-bench [--repo PATH] [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
 | `embeddings [--repo PATH] [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings for the repository database. This command is only available in builds with `fastembed` or `embeddings`. |
 
@@ -83,10 +84,11 @@ When `--db` is omitted, commands use the same per-repository database in the OS 
 
 ## MCP tools
 
-The server registers these eight tools:
+The server registers these nine tools:
 
 | Tool | Behavior |
 |---|---|
+| `verigraph_stats` | Returns file/node/edge/unresolved counts and the resolved call/inheritance reference rate. |
 | `verigraph_search_symbol` | Searches names and qualified names with FTS5, with a `LIKE` fallback. Optional vector reranking is available in an embeddings-enabled build when compatible vectors exist in the database. |
 | `verigraph_slice_context` | Returns a one- or multi-target subgraph context bundle, packed into a shared token budget. Optional config assets use a reserved part of the budget. |
 | `verigraph_verify_file` | Checks an edited Python file against the indexed graph snapshot. |
@@ -126,7 +128,7 @@ The slicer traverses incoming and outgoing semantic relationships around target 
 - **L1:** signature plus docstring/contract for nearby nodes.
 - **L0:** signature only for more distant nodes or when space is tight.
 
-Multiple targets share one budget and duplicate nodes are visited once. `--include-configs` adds related manifest facts while reserving a sub-budget for them. By default the token count is estimated using `ceil(UTF-8 byte length / 4)`, not an exact model tokenizer. Build with `--features exact-tokens` to use `cl100k_base`. The selected tokenizer can differ from the model used by a consuming agent.
+Multiple targets share one budget and duplicate nodes are visited once. `--include-configs` adds related manifest facts while reserving a sub-budget for them. By default the token count is estimated using `ceil(UTF-8 byte length / 4)`, not an exact model tokenizer. Build with `--features exact-tokens` to use `cl100k_base`; the same build exposes `count-tokens` for exact full-file baselines. `results/budget_sweep.py` runs the 1,200/2,400/4,800-token sweep for requests, Django, and Excalidraw, reporting token savings and candidate-node coverage (`packed / (packed + omitted)`). The selected tokenizer can differ from the model used by a consuming agent.
 
 ## Embedding search
 

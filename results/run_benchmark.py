@@ -297,7 +297,7 @@ def score_b1(pred_path: Path, truth_path: Path) -> dict:
 
 def confidence_breakdown_str(breakdown: dict) -> str:
     """Format confidence breakdown as a compact string for the report."""
-    tiers = {0.95: "0.95", 0.90: "0.90", 0.80: "0.80", 0.50: "0.50"}
+    tiers = {1.0: "1.00", 0.95: "0.95", 0.80: "0.80", 0.50: "0.50"}
     parts = []
     for conf in sorted(tiers, reverse=True):
         b = breakdown.get(conf, {})
@@ -516,7 +516,7 @@ def print_summary_table(results: list[dict]):
     # ── Confidence breakdown ───────────────────────────────────────────────
     print()
     print("  CONFIDENCE TIER BREAKDOWN  (edges at each tier / precision at that tier)")
-    print(f"  {'Repo':<14} {'0.95 (exact)':<22} {'0.90 (typed)':<22} {'0.80 (pkg)':<22} {'0.50 (global)':<22}")
+    print(f"  {'Repo':<14} {'1.00 (SCIP)':<22} {'0.95 (exact/typed)':<22} {'0.80 (pkg)':<22} {'0.50 (global)':<22}")
     print("  " + SEP * (WIDE - 2))
 
     for r in results:
@@ -525,7 +525,7 @@ def print_summary_table(results: list[dict]):
             continue
         bd = sc.get("confidence_breakdown", {})
         row = f"  {r['repo']:<14}"
-        for conf in [0.95, 0.90, 0.80, 0.50]:
+        for conf in [1.0, 0.95, 0.80, 0.50]:
             b = bd.get(conf, {})
             tp, fp = b.get("tp", 0), b.get("fp", 0)
             total = tp + fp
@@ -578,8 +578,8 @@ def write_csv(results: list[dict], csv_path: Path):
         "imports_p", "imports_r", "imports_f1",
         "imports_from_p", "imports_from_r", "imports_from_f1",
         "inherits_p", "inherits_r", "inherits_f1",
+        "conf_100_total", "conf_100_prec",
         "conf_095_total", "conf_095_prec",
-        "conf_090_total", "conf_090_prec",
         "conf_080_total", "conf_080_prec",
         "conf_050_total", "conf_050_prec",
     ]
@@ -604,8 +604,8 @@ def write_csv(results: list[dict], csv_path: Path):
             prec = tp / tot * 100 if tot > 0 else 0
             return tot, prec
 
+        c100 = conf_row(1.0)
         c095 = conf_row(0.95)
-        c090 = conf_row(0.90)
         c080 = conf_row(0.80)
         c050 = conf_row(0.50)
 
@@ -645,8 +645,8 @@ def write_csv(results: list[dict], csv_path: Path):
             "imports_p": rel_m("IMPORTS")[0], "imports_r": rel_m("IMPORTS")[1], "imports_f1": rel_m("IMPORTS")[2],
             "imports_from_p": rel_m("IMPORTS_FROM")[0], "imports_from_r": rel_m("IMPORTS_FROM")[1], "imports_from_f1": rel_m("IMPORTS_FROM")[2],
             "inherits_p": rel_m("INHERITS")[0], "inherits_r": rel_m("INHERITS")[1], "inherits_f1": rel_m("INHERITS")[2],
+            "conf_100_total": c100[0], "conf_100_prec": c100[1],
             "conf_095_total": c095[0], "conf_095_prec": c095[1],
-            "conf_090_total": c090[0], "conf_090_prec": c090[1],
             "conf_080_total": c080[0], "conf_080_prec": c080[1],
             "conf_050_total": c050[0], "conf_050_prec": c050[1],
         })

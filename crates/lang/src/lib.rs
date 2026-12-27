@@ -111,6 +111,7 @@ pub const LANGUAGE_JSX: &str = "jsx";
 pub const LANGUAGE_RUST: &str = "rust";
 pub const LANGUAGE_C: &str = "c";
 pub const LANGUAGE_CONFIG: &str = "config";
+pub const JSX_COMPONENT_REF_PREFIX: &str = "__verigraph_jsx_component__::";
 
 // ---------------------------------------------------------------------------
 // Node / edge / ref kind constants (single owner, compile-checked)
@@ -157,13 +158,13 @@ pub mod kinds {
     /// |------|---------|
     /// | 1.0  | SCIP compiler-resolved (ground truth) |
     /// | 0.95 | Exact same-file or import-bound match (direct definition) |
-    /// | 0.90 | Typed-receiver match (annotation inference resolved the type) |
+    /// | 0.95 | Typed-receiver match (annotation inference resolved the type) |
     /// | 0.80 | Same-package unique match (directory-scoped) |
     /// | 0.50 | Global unique bare-name fallback (weakest; repo-wide unique) |
     pub const CONF_SCIP: f64 = 1.0;
     pub const CONF_EXACT: f64 = 0.95;    // same-file / import-bound exact match
     pub const CONF_AST_SCOPE: f64 = 0.95; // alias kept for existing callers
-    pub const CONF_TYPED: f64 = 0.90;    // typed-receiver / annotation match
+    pub const CONF_TYPED: f64 = 0.95;    // typed-receiver / annotation match
     pub const CONF_PKG: f64 = 0.80;      // same-package unique match
     pub const CONF_GLOBAL: f64 = 0.50;   // global unique bare-name fallback
 }
@@ -208,9 +209,8 @@ pub mod tuning {
 
 /// Module roots that are external to any indexed repository. Resolution
 /// attempts against them are skipped before any lookup so they never pollute
-/// dropped counts or waste candidate generation. Deliberately narrow: repo
-/// package names that can also be local (e.g. `django` inside the django
-/// monorepo) are excluded from these lists.
+/// dropped counts or waste candidate generation. Repo package roots that are
+/// common collision risks (such as `django` and `requests`) stay excluded.
 pub mod external {
     const PYTHON_ROOTS: &[&str] = &[
         // ── Standard library ─────────────────────────────────────────────────
@@ -242,9 +242,9 @@ pub mod external {
         "jinja2", "jwt",
         "kombu",
         "multidict",
-        "numpy", "np",
+        "numpy", "np", "pandas", "pd",
         "packaging", "paramiko", "passlib", "PIL", "pkg_resources",
-        "pydantic", "pymongo", "psycopg2", "psutil",
+        "pydantic", "pymongo", "psycopg2", "psutil", "fastapi", "flask",
         "setuptools", "six", "sqlalchemy",
         "toml", "tomllib",
         "tqdm", "twisted",
@@ -569,4 +569,21 @@ pub fn tier3_language(ext: &str) -> Option<&'static str> {
     TIER3_EXTENSIONS.iter()
         .find(|(e, _)| *e == ext_lc.as_str())
         .map(|(_, lang)| *lang)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn external_roots_cover_requested_python_and_javascript_packages() {
+        for root in [
+            "pydantic", "sqlalchemy", "celery", "aiohttp", "httpx", "click",
+            "flask", "fastapi", "numpy", "pandas", "attr", "aiofiles",
+            "tailwindcss", "webpack", "vite", "esbuild", "express", "koa",
+            "fastify", "graphql", "apollo",
+        ] {
+            assert!(super::external::is_external_root(root), "{root}");
+        }
+        assert!(!super::external::is_external_root("django"));
+        assert!(!super::external::is_external_root("requests"));
+    }
 }

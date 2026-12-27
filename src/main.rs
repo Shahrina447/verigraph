@@ -46,6 +46,11 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Count cl100k_base tokens in a file (requires --features exact-tokens)
+    CountTokens {
+        /// File whose UTF-8 contents should be tokenized
+        input: PathBuf,
+    },
     /// Start the Verigraph MCP server over stdio
     Serve {
         /// Path to the SQLite database
@@ -477,6 +482,15 @@ fn main() -> Result<()> {
                 println!("    {kind:<16}: {count}");
             }
         }
+        Commands::CountTokens { input } => {
+            if !cfg!(feature = "exact-tokens") {
+                anyhow::bail!(
+                    "count-tokens requires a binary built with `--features exact-tokens`"
+                );
+            }
+            let text = fs::read_to_string(&input)?;
+            println!("{}", slicer::budget::count_tokens(&text));
+        }
         Commands::Serve {
             db,
             repo,
@@ -620,6 +634,9 @@ mod mcp_config_tests {
                 | super::Commands::Verify { db, .. }
                 | super::Commands::Slice { db, .. } => db,
                 super::Commands::Init { .. } => {
+                    unreachable!("not included in database defaults")
+                }
+                super::Commands::CountTokens { .. } => {
                     unreachable!("not included in database defaults")
                 }
                 #[cfg(any(feature = "embeddings", feature = "fastembed"))]

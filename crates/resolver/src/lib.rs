@@ -234,18 +234,18 @@ pub fn resolve_edges_with_repo(
     }
 
     // Pass 1b — inheritance refs.
-    let inherits: Vec<(String, String, String)> = {
+    let inherits: Vec<(i64, String, String, String)> = {
         let mut stmt = conn.prepare(
-            "SELECT src_id, raw_symbol, file_path
+            "SELECT rowid, src_id, raw_symbol, file_path
              FROM unresolved_refs WHERE kind = ?1",
         )?;
         let rows = stmt.query_map(params![kinds::REF_INHERITS], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for (src_id, raw_symbol, file_path) in inherits {
+    for (ref_id, src_id, raw_symbol, file_path) in inherits {
         let inherits_head = raw_symbol
             .split(['.', ':', '/'])
             .next()
@@ -278,6 +278,10 @@ pub fn resolve_edges_with_repo(
                     kinds::TIER_AST_SCOPE,
                 )?;
                 stats.resolved_inherits += 1;
+                conn.execute(
+                    "DELETE FROM unresolved_refs WHERE rowid = ?1",
+                    params![ref_id],
+                )?;
             }
         } else {
             stats.dropped_external_or_ambiguous += 1;
@@ -285,19 +289,26 @@ pub fn resolve_edges_with_repo(
     }
 
     // Pass 2 — call refs.
-    let calls: Vec<(String, String, String, i64, Option<String>)> = {
+    let calls: Vec<(i64, String, String, String, i64, Option<String>)> = {
         let mut stmt = conn.prepare(
-            "SELECT src_id, raw_symbol, file_path, line, enclosing_class
+            "SELECT rowid, src_id, raw_symbol, file_path, line, enclosing_class
              FROM unresolved_refs WHERE kind = ?1",
         )?;
         let rows = stmt.query_map(params![kinds::REF_CALLS], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
     let total_calls = calls.len();
-    for (i, (src_id, raw_symbol, file_path, line, enclosing_class)) in
+    for (i, (ref_id, src_id, raw_symbol, file_path, line, enclosing_class)) in
         calls.into_iter().enumerate()
     {
         let i = i + 1;
@@ -305,6 +316,10 @@ pub fn resolve_edges_with_repo(
             eprintln!("[resolver] processed {i}/{total_calls} calls");
         }
 
+        let is_jsx_component_ref = raw_symbol.starts_with(lang::JSX_COMPONENT_REF_PREFIX);
+        let raw_symbol = raw_symbol
+            .strip_prefix(lang::JSX_COMPONENT_REF_PREFIX)
+            .unwrap_or(&raw_symbol);
         let normalized_symbol = raw_symbol.replace("->", ".");
         let call_head: String = normalized_symbol
             .split(['.', ':', '/', ' '])
@@ -338,6 +353,7 @@ pub fn resolve_edges_with_repo(
             &raw_symbol,
             &file_path,
             enclosing_class.as_deref(),
+            is_jsx_component_ref,
         )?;
         match resolution {
             CallResolution::Resolved(dst_id, confidence) => {
@@ -354,6 +370,10 @@ pub fn resolve_edges_with_repo(
                     },
                 )?;
                 stats.resolved_calls += 1;
+                conn.execute(
+                    "DELETE FROM unresolved_refs WHERE rowid = ?1",
+                    params![ref_id],
+                )?;
             }
             CallResolution::Dropped {
                 ambiguous,
@@ -386,6 +406,7 @@ fn resolve_call(
     raw_symbol: &str,
     file_path: &str,
     enclosing_class: Option<&str>,
+    is_jsx_component_ref: bool,
 ) -> Result<CallResolution> {
     let normalized = raw_symbol.replace("->", ".");
     let (head, attr) = match normalized.split_once('.') {
@@ -420,7 +441,7 @@ fn resolve_call(
                         field_name,
                         chained_method,
                     )? {
-                        // Confidence 0.90: field type inferred from annotation,
+                        // Confidence 0.95: field type inferred from annotation,
                         // not directly declared as the receiver.
                         return Ok(CallResolution::Resolved(id, kinds::CONF_TYPED));
                     }
@@ -482,11 +503,9 @@ fn resolve_call(
         return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
     }
 
-    // Tier 2 & 3 bare-name fallbacks.
-    // Skip for TypeScript/TSX: too many name collisions across packages/modules
-    // in TS codebases make same-package and global guesses unreliable.
-    // Plain JS/JSX files have fewer modules and benefit from the fallback.
-    if !is_typescript_path(file_path) {
+    // Keep TypeScript fallbacks for ordinary calls, but avoid guessing JSX
+    // component targets that have no same-file or import-bound definition.
+    if !is_jsx_component_ref || !is_typescript_path(file_path) {
         // Tier 2: same-package unique match (0.80).
         match find_same_package_match(call_nodes, file_path, head, false) {
             Some(Some(id)) => return Ok(CallResolution::Resolved(id, kinds::CONF_PKG)),
@@ -943,6 +962,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(call_dst, "src/util.c::helper");
+        let unresolved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE src_id = 'src/main.c::run' AND kind = 'calls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved, 0, "resolved calls should leave no unresolved row");
         let import_dst: String = conn
             .query_row(
                 "SELECT dst_id FROM edges WHERE kind = 'imports' AND src_id = 'file::src/main.c'",
@@ -997,6 +1024,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dst, "m.py::Grand.helper");
+        let unresolved_inherits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE kind = 'inherits'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved_inherits, 0);
     }
 
     #[test]
@@ -1085,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn call_drops_report_reasons_and_typescript_skips_bare_fallbacks() {
+    fn typed_tiers_allow_ts_calls_but_skip_unbound_jsx_components() {
         let conn = Connection::open_in_memory().unwrap();
         slicer::schema::init_db(&conn).unwrap();
         conn.execute_batch(
@@ -1096,7 +1131,8 @@ mod tests {
              ('src/caller.ts', 'h4', 'typescript', 100, 0),
              ('other/helper.ts', 'h5', 'typescript', 100, 0),
              ('srcx/caller.tsx', 'h6', 'tsx', 100, 0),
-             ('src/local.ts', 'h7', 'typescript', 100, 0);
+             ('src/local.ts', 'h7', 'typescript', 100, 0),
+             ('other/Widget.tsx', 'h8', 'tsx', 100, 0);
              INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract) VALUES
              ('pkg/caller.py::caller', 'func', 'caller', 'pkg.caller', 'pkg/caller.py', 1, 2, 0, 10, 'def caller():', ''),
              ('pkg/one.py::duplicate', 'func', 'duplicate', 'pkg.one.duplicate', 'pkg/one.py', 1, 2, 0, 10, 'def duplicate():', ''),
@@ -1105,7 +1141,8 @@ mod tests {
              ('src/caller.ts::run', 'func', 'run', 'src.caller.run', 'src/caller.ts', 1, 2, 0, 10, 'function run():', ''),
              ('other/helper.ts::helper', 'func', 'helper', 'other.helper', 'other/helper.ts', 1, 2, 0, 10, 'function helper():', ''),
              ('srcx/caller.tsx::run', 'func', 'run', 'srcx.caller.run', 'srcx/caller.tsx', 1, 2, 0, 10, 'function run():', ''),
-             ('src/local.ts::localOnly', 'func', 'localOnly', 'src.local.localOnly', 'src/local.ts', 1, 2, 0, 10, 'function localOnly():', '');
+             ('src/local.ts::localOnly', 'func', 'localOnly', 'src.local.localOnly', 'src/local.ts', 1, 2, 0, 10, 'function localOnly():', ''),
+             ('other/Widget.tsx::Widget', 'class', 'Widget', 'other.Widget', 'other/Widget.tsx', 1, 2, 0, 10, 'class Widget {}', '');
              INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line, enclosing_class) VALUES
              ('pkg/caller.py::caller', 'duplicate', 'calls', 'pkg/caller.py', 1, NULL),
              ('pkg/caller.py::caller', 'obj.foo', 'calls', 'pkg/caller.py', 2, NULL),
@@ -1113,15 +1150,32 @@ mod tests {
              ('pkg/caller.py::caller', 'self.assertCustom', 'calls', 'pkg/caller.py', 4, NULL),
              ('src/caller.ts::run', 'helper', 'calls', 'src/caller.ts', 1, NULL),
              ('srcx/caller.tsx::run', 'helper', 'calls', 'srcx/caller.tsx', 1, NULL),
-             ('src/caller.ts::run', 'localOnly', 'calls', 'src/caller.ts', 2, NULL);",
+             ('src/caller.ts::run', 'localOnly', 'calls', 'src/caller.ts', 2, NULL),
+             ('srcx/caller.tsx::run', '__verigraph_jsx_component__::Widget', 'calls', 'srcx/caller.tsx', 3, NULL);",
         )
         .unwrap();
 
         let stats = resolve_edges(&conn).unwrap();
-        assert_eq!(stats.resolved_calls, 0);
-        assert_eq!(stats.dropped_external_or_ambiguous, 6);
+        assert_eq!(stats.resolved_calls, 3);
+        assert_eq!(stats.dropped_external_or_ambiguous, 4);
         assert_eq!(stats.dropped_ambiguous, 1);
         assert_eq!(stats.dropped_unknown_receiver, 2);
         assert_eq!(stats.external_skipped, 1);
+        let global_confidence: f64 = conn
+            .query_row(
+                "SELECT confidence FROM edges WHERE src_id = 'src/caller.ts::run' AND dst_id = 'other/helper.ts::helper'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(global_confidence, kinds::CONF_GLOBAL);
+        let jsx_ref_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE raw_symbol = '__verigraph_jsx_component__::Widget'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jsx_ref_count, 1, "a JSX component must not use global fallback");
     }
 }

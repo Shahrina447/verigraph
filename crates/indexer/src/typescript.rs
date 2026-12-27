@@ -356,7 +356,7 @@ fn walk_node(
                     if let Some(src_id) = scope_stack.last() {
                         parsed.push_ref(RefRow {
                             src_id: src_id.clone(),
-                            raw_symbol: name,
+                            raw_symbol: format!("{}{name}", lang::JSX_COMPONENT_REF_PREFIX),
                             kind: kinds::REF_CALLS,
                             line,
                             enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),

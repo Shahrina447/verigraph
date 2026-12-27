@@ -16,8 +16,12 @@ REPO   = Path.home() / "codegraph-bench/repos/django"
 DB     = Path(__file__).resolve().parent.parent / "django.db"
 BUDGET = 1200
 
-def est_tokens(text: str) -> int:
-    return (len(text) + 3) // 4 if text else 0
+VERIGRAPH_BIN = Path(__file__).resolve().parent.parent / "target/release/verigraph"
+
+def exact_tokens(path: Path) -> int:
+    return int(subprocess.check_output(
+        [str(VERIGRAPH_BIN), "count-tokens", str(path)], text=True
+    ).strip())
 
 conn = sqlite3.connect(DB)
 
@@ -28,6 +32,8 @@ targets = conn.execute("""
     JOIN edges e ON (e.src_id = n.id OR e.dst_id = n.id)
     WHERE n.kind = 'func'
       AND n.file_path NOT LIKE '%/tests/%'
+      AND n.file_path NOT LIKE 'tests/%'
+      AND n.file_path NOT LIKE '%/test/%'
       AND n.file_path NOT LIKE '%/migrations/%'
     GROUP BY n.id
     ORDER BY deg DESC
@@ -50,19 +56,20 @@ for node_id, rel_path, deg in targets:
             (e.dst_id = ? AND n2.id = e.src_id)
         )
         WHERE n2.file_path NOT LIKE '%/tests/%'
+          AND n2.file_path NOT LIKE 'tests/%'
+          AND n2.file_path NOT LIKE '%/test/%'
           AND n2.file_path NOT LIKE '%/migrations/%'
     """, (node_id, node_id)):
         neighbor_files.add(nf)
 
     naive_tokens = sum(
-        est_tokens((REPO / f).read_text(errors="ignore"))
+        exact_tokens(REPO / f)
         for f in neighbor_files if (REPO / f).exists()
     )
 
     # 2. Verigraph slice
-    verigraph_bin = Path(__file__).resolve().parent.parent / "target/release/verigraph"
     out = subprocess.check_output([
-        str(verigraph_bin),
+        str(VERIGRAPH_BIN),
         "slice", node_id,
         "--repo", str(REPO),
         "--db", str(DB),
@@ -89,7 +96,7 @@ for node_id, rel_path, deg in targets:
 os.makedirs("results", exist_ok=True)
 out_path = Path("results/token_savings_django.csv")
 with open(out_path, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=rows[0].keys())
+    w = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator="\n")
     w.writeheader()
     w.writerows(rows)
 

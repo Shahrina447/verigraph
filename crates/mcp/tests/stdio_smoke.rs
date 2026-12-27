@@ -111,7 +111,7 @@ fn test_mcp_smoke() {
     send_msg(stdin, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
     // -----------------------------------------------------------------------
-    // 2. tools/list — verify all 8 tools are registered with valid JSON schemas
+    // 2. tools/list — verify all tools are registered with valid JSON schemas
     // -----------------------------------------------------------------------
     send_msg(stdin, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
     let list_resp = read_msg(&mut reader);
@@ -125,6 +125,7 @@ fn test_mcp_smoke() {
         .collect();
 
     let expected_tools = [
+        "verigraph_stats",
         "verigraph_slice_context",
         "verigraph_verify_file",
         "verigraph_search_symbol",
@@ -139,6 +140,16 @@ fn test_mcp_smoke() {
             tools.contains(&tool.to_string()),
             "missing tool: {tool}. registered tools: {tools:?}"
         );
+    }
+
+    send_msg(stdin, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"verigraph_stats","arguments":{}}}"#);
+    let stats_resp = read_msg(&mut reader);
+    let stats: serde_json::Value = serde_json::from_str(&stats_resp).expect("stats response valid JSON");
+    let stats_text = stats["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+    let stats_data: serde_json::Value =
+        serde_json::from_str(stats_text).expect("stats content is JSON");
+    for field in ["files", "nodes", "edges", "unresolved", "resolution_rate"] {
+        assert!(stats_data.get(field).is_some(), "missing stats field {field}");
     }
 
     for tool_obj in tool_objs {

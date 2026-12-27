@@ -10,8 +10,10 @@ DB     = Path(__file__).resolve().parent.parent / "redis.db"
 BUDGET = 1200
 VG     = Path(__file__).resolve().parent.parent / "target/release/verigraph"
 
-def est_tokens(text: str) -> int:
-    return (len(text) + 3) // 4 if text else 0
+def exact_tokens(path: Path) -> int:
+    return int(subprocess.check_output(
+        [str(VG), "count-tokens", str(path)], text=True
+    ).strip())
 
 conn = sqlite3.connect(DB)
 
@@ -46,7 +48,7 @@ for node_id, rel_path, deg in targets:
         neighbor_files.add(nf)
 
     naive_tokens = sum(
-        est_tokens((REPO / f).read_text(errors="ignore"))
+        exact_tokens(REPO / f)
         for f in neighbor_files if (REPO / f).exists()
     )
 
@@ -74,7 +76,7 @@ for node_id, rel_path, deg in targets:
 os.makedirs("results", exist_ok=True)
 out_path = Path("results/token_savings_redis.csv")
 with open(out_path, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=rows[0].keys())
+    w = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator="\n")
     w.writeheader(); w.writerows(rows)
 
 avg_saved = sum(r["reduction_pct"] for r in rows) / len(rows)

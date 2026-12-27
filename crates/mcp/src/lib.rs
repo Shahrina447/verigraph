@@ -144,6 +144,15 @@ struct TraceNode {
     hop: usize,
 }
 
+#[derive(Serialize)]
+struct GraphStats {
+    files: i64,
+    nodes: i64,
+    edges: i64,
+    unresolved: i64,
+    resolution_rate: f64,
+}
+
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -188,6 +197,21 @@ impl VerigraphServer {
             repo_root,
             tool_router: Self::tool_router(),
         })
+    }
+
+    #[tool(
+        description = "Return indexed file, node, edge, and unresolved-reference counts plus the resolved call/inheritance reference rate."
+    )]
+    async fn verigraph_stats(&self) -> Result<CallToolResult, McpError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| McpError::internal_error("lock poisoned", None))?;
+        let stats = graph_stats(&conn)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let json = serde_json::to_string_pretty(&stats)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
     // -----------------------------------------------------------------------
@@ -617,6 +641,37 @@ impl VerigraphServer {
     }
 }
 
+fn graph_stats(conn: &Connection) -> rusqlite::Result<GraphStats> {
+    let files = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+    let nodes = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+    let edges = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
+    let unresolved = conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
+    let resolved_refs = conn.query_row(
+        "SELECT
+             (SELECT COUNT(*) FROM edge_call_sites WHERE kind = ?1)
+           + (SELECT COUNT(*) FROM edges WHERE kind = ?2)",
+        params![lang::kinds::EDGE_CALLS, lang::kinds::EDGE_INHERITS],
+        |r| r.get::<_, i64>(0),
+    )?;
+    let unresolved_refs = conn.query_row(
+        "SELECT COUNT(*) FROM unresolved_refs WHERE kind IN (?1, ?2)",
+        params![lang::kinds::REF_CALLS, lang::kinds::REF_INHERITS],
+        |r| r.get::<_, i64>(0),
+    )?;
+    let total_refs = resolved_refs + unresolved_refs;
+    Ok(GraphStats {
+        files,
+        nodes,
+        edges,
+        unresolved,
+        resolution_rate: if total_refs == 0 {
+            0.0
+        } else {
+            resolved_refs as f64 / total_refs as f64
+        },
+    })
+}
+
 // ---------------------------------------------------------------------------
 // BFS helper for caller/callee tracing
 // ---------------------------------------------------------------------------
@@ -852,6 +907,37 @@ mod tests {
             params![id, name, path],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn graph_stats_counts_resolved_and_unresolved_references() {
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        add_file(&conn, "src/app.py");
+        add_node(&conn, "src/app.py::caller", "caller", "src/app.py");
+        add_node(&conn, "src/app.py::callee", "callee", "src/app.py");
+        conn.execute(
+            "INSERT INTO edges (src_id, dst_id, kind, confidence, source_tier, is_semantic)
+             VALUES ('src/app.py::caller', 'src/app.py::callee', 'calls', 0.95, 'ast_scope', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edge_call_sites (src_id, dst_id, kind, call_line, call_expr)
+             VALUES ('src/app.py::caller', 'src/app.py::callee', 'calls', 3, 'callee()')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line)
+             VALUES ('src/app.py::caller', 'missing', 'calls', 'src/app.py', 4)",
+            [],
+        )
+        .unwrap();
+
+        let stats = graph_stats(&conn).unwrap();
+        assert_eq!((stats.files, stats.nodes, stats.edges, stats.unresolved), (1, 2, 1, 1));
+        assert_eq!(stats.resolution_rate, 0.5);
     }
 
     #[test]

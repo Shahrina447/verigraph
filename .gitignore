@@ -8,12 +8,14 @@
 *.db-shm
 *.db-wal
 
-# Benchmark result artifacts (raw edges only — keep scripts and CSVs)
+# Benchmark result artifacts (raw edges only — retain source scripts and sweep CSV)
 results/*.jsonl
 results/*.json
 results/bench_run_*/
 results/bench_phase*/
-results/
+results/*
+!results/budget_sweep.py
+!results/budget_sweep.csv
 
 pyproject.toml
 uv.lock

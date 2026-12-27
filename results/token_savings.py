@@ -1,10 +1,10 @@
 """
 Token-savings ratio: naive full-file context vs verigraph slice --budget 1200.
-Uses the same ~4 chars/token estimator as crates/slicer/src/budget.rs.
+Uses cl100k_base counts for both the full-file baseline and the Verigraph slice.
 Saves results/token_savings.csv.
 
 Usage (from ~/verigraph):
-    cargo build --bin verigraph
+    cargo build --release --features exact-tokens
     python3 results/token_savings.py
 """
 import csv
@@ -26,8 +26,10 @@ parser.add_argument("--budget", type=int, default=1200)
 parser.add_argument("--hops", type=int, default=2)
 args = parser.parse_args()
 
-def est_tokens(text: str) -> int:
-    return (len(text) + 3) // 4 if text else 0
+def exact_tokens(path: Path) -> int:
+    return int(subprocess.check_output(
+        [str(args.binary), "count-tokens", str(path)], text=True
+    ).strip())
 
 conn = sqlite3.connect(args.db)
 
@@ -72,7 +74,7 @@ for node_id, rel_path, deg in targets:
         neighbor_files.add(nf)
 
     naive_tokens = sum(
-        est_tokens((args.repo / f).read_text(errors="ignore"))
+        exact_tokens(args.repo / f)
         for f in neighbor_files if (args.repo / f).exists()
     )
 
@@ -105,7 +107,7 @@ for node_id, rel_path, deg in targets:
 args.out.parent.mkdir(parents=True, exist_ok=True)
 out_path = args.out
 with open(out_path, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=rows[0].keys())
+    w = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator="\n")
     w.writeheader()
     w.writerows(rows)
 

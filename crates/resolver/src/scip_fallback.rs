@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use protobuf::Message;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use graphdb::rows as db_rows;
 use lang::kinds;
 use scip::types::{Index, SymbolRole};
@@ -156,16 +156,18 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
     };
 
     // 4. Resolve remaining unresolved_refs via SCIP occurrences.
-    let unresolved: Vec<(String, String, String, String, i64)> = {
-        let mut stmt =
-            conn.prepare("SELECT src_id, raw_symbol, kind, file_path, line FROM unresolved_refs")?;
+    let unresolved: Vec<(i64, String, String, String, String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT rowid, src_id, raw_symbol, kind, file_path, line FROM unresolved_refs",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -173,7 +175,7 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
 
     let tx = conn.unchecked_transaction()?;
 
-    for (src_id, raw_symbol, kind, file_path, line) in unresolved {
+    for (ref_id, src_id, raw_symbol, kind, file_path, line) in unresolved {
         if kind == kinds::REF_CALLS && existing_call_lines.contains(&(src_id.clone(), line)) {
             continue;
         }
@@ -195,6 +197,10 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
                 confidence: kinds::CONF_SCIP,
                 source_tier: kinds::TIER_SCIP,
             },
+        )?;
+        tx.execute(
+            "DELETE FROM unresolved_refs WHERE rowid = ?1",
+            params![ref_id],
         )?;
         if kind == kinds::REF_CALLS {
             stats.scip_resolved_calls += 1;
@@ -388,6 +394,14 @@ mod tests {
             .unwrap();
         assert_eq!(tier, "scip");
         assert_eq!(conf, 1.0);
+        let unresolved_calls: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE kind = 'calls'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved_calls, 0);
     }
 
     #[test]

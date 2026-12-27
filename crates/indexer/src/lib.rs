@@ -1103,7 +1103,13 @@ render(<Card title=\"x\" />);
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        assert!(refs.iter().any(|r| r == "Button"), "expected JSX Button ref, got {refs:?}");
+        assert!(
+            refs.iter()
+                .any(|r| {
+                    r.strip_prefix(lang::JSX_COMPONENT_REF_PREFIX) == Some("Button")
+                }),
+            "expected JSX Button ref, got {refs:?}"
+        );
     }
 
     #[test]
