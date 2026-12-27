@@ -6,7 +6,7 @@ Verigraph is a local Rust code graph indexer and MCP server. It parses source fi
 
 - **Indexed source:** Python (`.py`); TypeScript (`.ts`, `.tsx`); JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`); Rust (`.rs`); and C (`.c`, `.h`). Parsing is tree-sitter based.
 - **Manifest data:** `Cargo.toml`, `pyproject.toml`, `package.json`, `Dockerfile`, and files named `requirements*.txt` are indexed as configuration assets.
-- **Storage:** SQLite, including FTS5 for symbol search. A database belongs to an indexed repository and is normally stored under that repository's `.verigraph/` directory.
+- **Storage:** SQLite, including FTS5 for symbol search. The active database is stored outside the checkout in the OS user cache, under `verigraph/repos/`. Linux uses `$XDG_CACHE_HOME` or `~/.cache`, macOS uses `~/Library/Caches`, and Windows uses `%LOCALAPPDATA%`. A stable hash of the canonical repository path keeps checkouts separate. Pass `--db PATH` to override the location.
 - **Serving:** an MCP server over stdio. There is no HTTP graph API in this repository.
 - **Web UI:** `ui/` contains a Next.js starter page and unconnected graph-viewer components. It is not currently a usable Verigraph UI. The components import `@xyflow/react`, which is absent from `ui/package.json` and its lockfile.
 - **Verification:** the verifier currently parses Python files only. It compares the edited file with the stored graph snapshot to report syntax issues, removed symbols, broken callers, and signature changes. It does not itself run tests or update the index.
@@ -43,7 +43,7 @@ Index a repository and print an MCP client configuration:
 ./target/release/verigraph init /path/to/repository
 ```
 
-By default this creates `.verigraph/<repository-name>.db` in the target repository. To write a client config file directly:
+By default this creates the repository's SQLite database in the OS user cache, outside the target repository. To write a client config file directly:
 
 ```sh
 ./target/release/verigraph init /path/to/repository --write cursor
@@ -55,14 +55,14 @@ The `init` command writes `.cursor/mcp.json` or `.vscode/mcp.json` respectively.
 To index and serve manually:
 
 ```sh
-./target/release/verigraph index /path/to/repository \
-  --db /path/to/repository/.verigraph/repository.db
+./target/release/verigraph index /path/to/repository
 
 ./target/release/verigraph serve \
-  --db /path/to/repository/.verigraph/repository.db \
   --repo /path/to/repository \
   --watch
 ```
+
+Both commands resolve the same default cache database from the repository path. Use `--db /path/to/database.db` on both commands when you want a custom location.
 
 `serve` expects an existing database. It performs schema migration before starting but does not run a repository index on startup. MCP clients start this process and communicate with it through stdio.
 
@@ -72,14 +72,14 @@ To index and serve manually:
 |---|---|
 | `init [REPO] [--db PATH] [--write cursor\|vscode]` | Index a repository, resolve edges, and print or write client configuration. `REPO` defaults to `.`. |
 | `index REPO [--db PATH] [--scip FILE]` | Incrementally index files, resolve static edges when files changed, and optionally apply SCIP resolution. |
-| `serve --db PATH --repo PATH [--scip FILE] [--watch]` | Run the MCP stdio server; optionally apply SCIP facts on startup and watch for file changes. |
+| `serve --repo PATH [--db PATH] [--scip FILE] [--watch]` | Run the MCP stdio server; optionally apply SCIP facts on startup and watch for file changes. |
 | `slice NODE_ID --repo PATH [--db PATH] [--budget N] [--hops N] [--json] [--include-configs]` | Print a token-budgeted graph context slice as Markdown or JSON. |
 | `verify FILE --repo PATH [--db PATH]` | Run the Python-only post-edit verification against the indexed state. |
-| `stats [--db PATH]` | Print file, node, edge, import, unresolved-reference, asset, and kind counts. |
-| `export-bench [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
-| `embeddings [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings. This command is only available in builds with `fastembed` or `embeddings`. |
+| `stats [--repo PATH] [--db PATH]` | Print file, node, edge, import, unresolved-reference, asset, and kind counts for the repository (default `.`). |
+| `export-bench [--repo PATH] [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
+| `embeddings [--repo PATH] [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings for the repository database. This command is only available in builds with `fastembed` or `embeddings`. |
 
-Commands with an optional `--db` default to `verigraph.db`. `init` is the exception: it creates `.verigraph/<repository-name>.db` inside the selected repository unless `--db` is supplied. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
+When `--db` is omitted, commands use the same per-repository database in the OS user cache. `stats`, `export-bench`, and `embeddings` use the current directory as the repository unless `--repo` is supplied. An explicit `--db` path remains available for existing databases and custom workflows. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
 
 ## MCP tools
 

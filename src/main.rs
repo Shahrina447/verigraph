@@ -5,8 +5,6 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_DB_PATH: &str = "verigraph.db";
-
 #[derive(Parser)]
 #[command(name = "verigraph", about = "Local-first Rust Code Graph MCP")]
 struct Cli {
@@ -21,32 +19,38 @@ enum Commands {
         /// Path to the repository root
         repo: PathBuf,
         /// Path to the output SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Optional SCIP index file (.scip) for Tier 2 fallback resolution
         #[arg(long)]
         scip: Option<PathBuf>,
     },
     /// Export resolved edges to canonical JSON for PipesHub B1 evaluation
     ExportBench {
+        /// Repository whose database should be exported (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Path to the output JSON file
         #[arg(long, default_value = "results/requests_edges.json")]
         out: PathBuf,
     },
     /// Print node/edge counts from an indexed database
     Stats {
+        /// Repository whose database should be inspected (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Start the Verigraph MCP server over stdio
     Serve {
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Path to the repository root (for L2 byte-span slicing and verification)
         #[arg(long)]
         repo: PathBuf,
@@ -65,8 +69,8 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Slice a token-budgeted subgraph context around a symbol node
     Slice {
@@ -76,8 +80,8 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Token budget
         #[arg(
             long,
@@ -99,9 +103,12 @@ enum Commands {
     /// backend "ollama" calls a local Ollama /api/embed HTTP endpoint.
     #[cfg(any(feature = "embeddings", feature = "fastembed"))]
     Embeddings {
+        /// Repository whose database should be updated (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
         /// Path to the SQLite database
-        #[arg(long, default_value = DEFAULT_DB_PATH)]
-        db: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Embedding backend: "fastembed" or "ollama"
         #[arg(long)]
         backend: Option<String>,
@@ -132,6 +139,81 @@ enum Commands {
         #[arg(long)]
         write: Option<String>,
     },
+}
+
+fn user_cache_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+            return Ok(PathBuf::from(path));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            return Ok(PathBuf::from(home).join("AppData").join("Local"));
+        }
+        anyhow::bail!("cannot find the Windows user cache directory (LOCALAPPDATA is unset)");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(PathBuf::from(home).join("Library").join("Caches"));
+        }
+        anyhow::bail!("cannot find the macOS user cache directory (HOME is unset)");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                return Ok(path);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(PathBuf::from(home).join(".cache"));
+        }
+        anyhow::bail!("cannot find the user cache directory (HOME is unset)");
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(PathBuf::from(home).join(".cache"));
+        }
+        anyhow::bail!("cannot find the user cache directory for this platform");
+    }
+}
+
+fn default_db_path(repo: &Path) -> Result<PathBuf> {
+    let canonical_repo = fs::canonicalize(repo)?;
+    // Stable, dependency-free path identity. The per-repository hash keeps
+    // same-named checkouts separate and avoids putting DB files in source trees.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in canonical_repo.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Ok(user_cache_dir()?
+        .join("verigraph")
+        .join("repos")
+        .join(format!("repo-{hash:016x}.db")))
+}
+
+fn resolve_db_path(repo: &Path, db: Option<PathBuf>) -> Result<PathBuf> {
+    match db {
+        Some(path) if path.is_absolute() => Ok(path),
+        Some(path) => Ok(std::env::current_dir()?.join(path)),
+        None => default_db_path(repo),
+    }
+}
+
+fn create_db_parent(db: &Path) -> Result<()> {
+    if let Some(parent) = db.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -181,25 +263,8 @@ fn write_mcp_config(
 
 fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Result<()> {
     let repo_abs = fs::canonicalize(&repo)?;
-    let repo_name = repo_abs
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("repo");
-
-    let db_path = match db {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => std::env::current_dir()?.join(path),
-        None => {
-            let dir = repo_abs.join(".verigraph");
-            fs::create_dir_all(&dir)?;
-            dir.join(format!("{repo_name}.db"))
-        }
-    };
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let db_path = resolve_db_path(&repo_abs, db)?;
+    create_db_parent(&db_path)?;
 
     println!(
         "Indexing {} -> {} ...",
@@ -270,11 +335,8 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
         Commands::Index { repo, db, scip } => {
-            if let Some(parent) = db.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
 
             let conn = Connection::open(&db)?;
             indexer::init_schema(&conn)?;
@@ -333,7 +395,9 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::ExportBench { db, out } => {
+        Commands::ExportBench { repo, db, out } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
             let mut stmt = conn.prepare(
                 "SELECT s.qualified_name, s.file_path, s.kind,
@@ -372,7 +436,9 @@ fn main() -> Result<()> {
             fs::write(&out, json)?;
             println!("Exported {} edges -> {}", edges.len(), out.display());
         }
-        Commands::Stats { db } => {
+        Commands::Stats { repo, db } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
             indexer::migrate_db(&conn)?;
             let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
@@ -417,6 +483,8 @@ fn main() -> Result<()> {
             scip,
             watch,
         } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             // Older databases may predate edges.is_semantic / asset_refs; the
             // slice and trace tools query those columns, so migrate first.
             {
@@ -436,6 +504,8 @@ fn main() -> Result<()> {
             rt.block_on(mcp::run_stdio(db, repo, watch))?;
         }
         Commands::Verify { file, repo, db } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
             let report = verifier::verify_python_file(&conn, &repo, &file)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -449,6 +519,8 @@ fn main() -> Result<()> {
             json,
             include_configs,
         } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
             indexer::migrate_db(&conn)?;
             let slice =
@@ -462,6 +534,7 @@ fn main() -> Result<()> {
         #[cfg(any(feature = "embeddings", feature = "fastembed"))]
         #[allow(unused_variables)]
         Commands::Embeddings {
+            repo,
             db,
             backend,
             #[cfg(feature = "embeddings")]
@@ -471,6 +544,8 @@ fn main() -> Result<()> {
             batch,
             include_tests,
         } => {
+            let db = resolve_db_path(&repo, db)?;
+            create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
             let default_backend = if cfg!(feature = "fastembed") {
                 "fastembed"
@@ -525,7 +600,7 @@ mod mcp_config_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn database_command_defaults_are_consistent() {
+    fn database_commands_default_to_the_repository_cache_database() {
         let commands: &[&[&str]] = &[
             &["verigraph", "index", "."],
             &["verigraph", "export-bench"],
@@ -540,7 +615,7 @@ mod mcp_config_tests {
             let db = match cli.command {
                 super::Commands::Index { db, .. }
                 | super::Commands::ExportBench { db, .. }
-                | super::Commands::Stats { db }
+                | super::Commands::Stats { db, .. }
                 | super::Commands::Serve { db, .. }
                 | super::Commands::Verify { db, .. }
                 | super::Commands::Slice { db, .. } => db,
@@ -550,8 +625,21 @@ mod mcp_config_tests {
                 #[cfg(any(feature = "embeddings", feature = "fastembed"))]
                 super::Commands::Embeddings { db, .. } => db,
             };
-            assert_eq!(db, PathBuf::from(super::DEFAULT_DB_PATH), "args: {args:?}");
+            assert_eq!(db, None, "args: {args:?}");
         }
+    }
+
+    #[test]
+    fn default_database_path_is_stable_and_outside_the_repository() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let first = super::default_db_path(&repo).unwrap();
+        let second = super::default_db_path(&repo).unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with(super::user_cache_dir().unwrap().join("verigraph")));
+        assert!(!first.starts_with(&repo));
     }
 
     #[test]
