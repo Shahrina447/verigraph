@@ -180,8 +180,6 @@ pub mod tuning {
     pub const RESOLVE_MAX_DEPTH: usize = 5;
     /// Resolver: max inheritance BFS depth for self/super lookups.
     pub const INHERIT_MAX_DEPTH: usize = 8;
-    /// Parallel indexer: files per rayon task.
-    pub const PARSE_CHUNK_SIZE: usize = 64;
     /// SQLite caps ATTACHed databases (bundled build: 10); flush in groups of 8.
     pub const ATTACH_GROUP_SIZE: usize = 8;
     /// File watcher debounce window.

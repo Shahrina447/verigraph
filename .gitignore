@@ -17,4 +17,4 @@ uv.lock
 .python-version
 src/verigraph
 
-results/cbm_bench
+results

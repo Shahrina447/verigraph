@@ -1,6 +1,6 @@
 //! Parallel parse-then-flush indexing.
 //!
-//! rayon parses chunks of files into `ParsedFile` row buffers on all cores
+//! rayon parses files into `ParsedFile` row buffers on its worker pool
 //! (no database access in workers at all). The main thread then writes all
 //! changed files together through `graphdb::flush_batch`, which:
 //!   - clears previous rows for all changed files in three bulk DELETEs
@@ -33,9 +33,7 @@ pub(crate) fn index_parallel(
 
     let existing_hashes: HashMap<String, String> = {
         let mut stmt = conn.prepare("SELECT file_path, content_hash FROM files")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
     };
 
@@ -46,11 +44,12 @@ pub(crate) fn index_parallel(
 
     // ── Parse phase: all cores ────────────────────────────────────────────
     let parse_started = Instant::now();
-    let chunk_results = candidates
-        .par_chunks(lang::tuning::PARSE_CHUNK_SIZE)
-        .map(|chunk| parallel_parse::parse_chunk(repo_root, chunk, &existing_hashes))
-        .collect::<Result<Vec<Vec<ParsedFileBox>>>>();
-    let chunk_results = match chunk_results {
+    let parse_workers = rayon::current_num_threads();
+    let parsed_files = candidates
+        .par_iter()
+        .map(|rel_path| parallel_parse::parse_one(repo_root, rel_path, &existing_hashes))
+        .collect::<Result<Vec<ParsedFileBox>>>();
+    let parsed_files = match parsed_files {
         Ok(results) => results,
         Err(parse_error) => {
             if clean_database {
@@ -64,13 +63,21 @@ pub(crate) fn index_parallel(
         }
     };
 
-    let parsed_files: Vec<ParsedFileBox> = chunk_results.into_iter().flatten().collect();
     let indexed = parsed_files.iter().filter(|f| f.parsed.is_some()).count();
     let skipped = parsed_files.len() - indexed;
-    let skipped_binary = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::Binary)).count();
-    let skipped_too_large = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::TooLarge)).count();
-    let skipped_unsupported = parsed_files.iter().filter(|f| f.skip_reason == Some(lang::SkipReason::UnsupportedExt)).count();
- let newly_skipped_indexed_files = candidates
+    let skipped_binary = parsed_files
+        .iter()
+        .filter(|f| f.skip_reason == Some(lang::SkipReason::Binary))
+        .count();
+    let skipped_too_large = parsed_files
+        .iter()
+        .filter(|f| f.skip_reason == Some(lang::SkipReason::TooLarge))
+        .count();
+    let skipped_unsupported = parsed_files
+        .iter()
+        .filter(|f| f.skip_reason == Some(lang::SkipReason::UnsupportedExt))
+        .count();
+    let newly_skipped_indexed_files = candidates
         .iter()
         .zip(&parsed_files)
         .any(|(path, file)| file.skip_reason.is_some() && existing_hashes.contains_key(path));
@@ -125,8 +132,10 @@ pub(crate) fn index_parallel(
         }
 
         eprintln!(
-            "[verigraph-index] parse {:.2}s | flush {:.2}s | total {:.2}s ({indexed} changed files)",
+            "[verigraph-index] parse {:.2}s (Rayon pool: {} threads, {} candidates) | flush {:.2}s | total {:.2}s ({indexed} changed files)",
             parse_elapsed.as_secs_f32(),
+            parse_workers,
+            candidates.len(),
             flush_started.elapsed().as_secs_f32(),
             started.elapsed().as_secs_f32(),
         );
