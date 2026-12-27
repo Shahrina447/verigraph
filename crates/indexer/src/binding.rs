@@ -15,13 +15,39 @@ pub fn lookup<'a>(stack: &'a BindingStack, name: &str) -> Option<&'a str> {
         .find_map(|scope| scope.get(name).map(String::as_str))
 }
 
-/// Rewrite `var.method` (any attribute chain rooted at a bound variable) into
-/// `InferredType.method` so the resolver can target the class-method node.
+/// Rewrite a call receiver into a resolvable qualified name.
+///
+/// Cases handled (in order):
+///
+/// 1. `var.method` where `var` is in the binding stack as `Type`:
+///    → `Type.method`
+///
+/// 2. `self.field.method` (or `cls.field.method`) where `field` is in the
+///    binding stack as `FieldType`:
+///    → `FieldType.method`
+///    This covers Django/HA patterns like `self.coordinator.async_refresh()`.
+///
+/// 3. Everything else: returned unchanged for the resolver to handle via
+///    `enclosing_class` and import-based lookup.
 pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
+    // Case 1: `head.tail` where `head` is a bound variable.
     if let Some((head, tail)) = raw_symbol.split_once('.')
         && let Some(ty) = lookup(stack, head) {
             return format!("{ty}.{tail}");
         }
+
+    // Case 2: `self.field.rest` or `cls.field.rest` — head is self/cls,
+    // so look up the next segment (`field`) in the binding stack.
+    if let Some(without_self) = raw_symbol
+        .strip_prefix("self.")
+        .or_else(|| raw_symbol.strip_prefix("cls."))
+    {
+        if let Some((field, rest)) = without_self.split_once('.')
+            && let Some(ty) = lookup(stack, field) {
+                return format!("{ty}.{rest}");
+            }
+    }
+
     raw_symbol
 }
 
