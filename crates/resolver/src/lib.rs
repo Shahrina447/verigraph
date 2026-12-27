@@ -823,7 +823,7 @@ fn resolve_module_symbol(
                             }
                         }
                     }
-                    if is_barrel(&cand) {
+                    if is_barrel(&cand) || index.has_reexports(&cand) {
                         // For dotted symbols like "BinaryHeap.push", look up
                         // the class part in the barrel's named re-exports first.
                         let barrel_sym = if let Some((class_part, _)) = sym.split_once('.') {
@@ -1177,5 +1177,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(jsx_ref_count, 1, "a JSX component must not use global fallback");
+    }
+
+    #[test]
+    fn resolves_named_typescript_reexport_from_non_barrel_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at) VALUES
+             ('src/components/CommandPalette/CommandPalette.tsx', 'h1', 'typescript', 100, 0),
+             ('src/components/Actions.tsx', 'h2', 'typescript', 100, 0),
+             ('src/components/shapeActionPredicates.ts', 'h3', 'typescript', 100, 0);
+             INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line, start_byte, end_byte, kb_l0_sig, kb_l1_contract) VALUES
+             ('src/components/CommandPalette/CommandPalette.tsx::CommandPaletteInner', 'func', 'CommandPaletteInner', 'CommandPaletteInner', 'src/components/CommandPalette/CommandPalette.tsx', 1, 2, 0, 10, 'function CommandPaletteInner() {}', ''),
+             ('src/components/shapeActionPredicates.ts::canChangeStrokeColor', 'func', 'canChangeStrokeColor', 'canChangeStrokeColor', 'src/components/shapeActionPredicates.ts', 1, 2, 0, 10, 'function canChangeStrokeColor() {}', '');
+             INSERT INTO imports (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line) VALUES
+             ('src/components/CommandPalette/CommandPalette.tsx', '../Actions', 'canChangeStrokeColor', NULL, 0, 0, 1),
+             ('src/components/Actions.tsx', './shapeActionPredicates', 'canChangeStrokeColor', NULL, 0, 1, 1);",
+        )
+        .unwrap();
+
+        let index = ModuleIndex::load(&conn, None).unwrap();
+        let call_nodes = CallNodeIndex::load(&conn).unwrap();
+        let result = resolve_call(
+            &conn,
+            &index,
+            &call_nodes,
+            "canChangeStrokeColor",
+            "src/components/CommandPalette/CommandPalette.tsx",
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result,
+            CallResolution::Resolved(id, confidence)
+                if id == "src/components/shapeActionPredicates.ts::canChangeStrokeColor"
+                    && confidence == kinds::CONF_EXACT
+        ));
     }
 }

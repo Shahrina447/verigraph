@@ -146,6 +146,7 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
 /// inputs module resolution needs.
 pub struct ModuleIndex {
     files: HashSet<String>,
+    reexport_files: HashSet<String>,
     pub tsconfig: TsConfigPaths,
 }
 
@@ -157,11 +158,21 @@ impl ModuleIndex {
         for row in rows {
             files.insert(row?);
         }
-        Ok(Self { files, tsconfig: load_tsconfig_paths(repo_root) })
+        let mut stmt = conn.prepare("SELECT DISTINCT file_path FROM imports WHERE is_reexport = 1")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut reexport_files = HashSet::new();
+        for row in rows {
+            reexport_files.insert(row?);
+        }
+        Ok(Self { files, reexport_files, tsconfig: load_tsconfig_paths(repo_root) })
     }
 
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains(path)
+    }
+
+    pub fn has_reexports(&self, path: &str) -> bool {
+        self.reexport_files.contains(path)
     }
 
     /// Resolve a module specifier to an indexed file path, or None.
