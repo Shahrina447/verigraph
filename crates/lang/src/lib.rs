@@ -197,6 +197,7 @@ pub mod tuning {
 /// monorepo) are excluded from these lists.
 pub mod external {
     const PYTHON_ROOTS: &[&str] = &[
+        // ── Standard library ─────────────────────────────────────────────────
         "os", "sys", "json", "re", "math", "time", "typing", "collections",
         "functools", "itertools", "pathlib", "subprocess", "logging",
         "datetime", "unittest", "pytest", "dataclasses", "enum", "copy",
@@ -204,23 +205,102 @@ pub mod external {
         "shutil", "glob", "textwrap", "inspect", "traceback", "types",
         "string", "random", "socket", "threading", "multiprocessing", "queue",
         "ctypes", "platform", "statistics", "decimal", "fractions", "secrets",
+        "struct", "weakref", "gc", "signal", "atexit", "pprint", "difflib",
+        "calendar", "locale", "gettext", "argparse", "configparser", "csv",
+        "sqlite3", "xml", "html", "http", "email", "smtplib", "ftplib",
+        "urllib", "ssl", "base64", "binascii", "codecs", "unicodedata",
+        "dis", "ast", "token", "tokenize", "linecache", "pkgutil",
+        "importlib", "zipfile", "tarfile", "gzip", "bz2", "lzma",
+        "pickle", "shelve", "dbm", "heapq", "bisect", "array",
+        "concurrent", "selectors", "mmap",
+        // ── Popular third-party packages safe to treat as always-external ─────
+        // (Never the repo being indexed — unlike django/requests/flask which
+        //  can be the indexed repo itself. These are infrastructure packages.)
+        "aiohttp", "aiofiles", "aiosignal", "aiodns",
+        "attr", "attrs",
+        "babel", "boto3", "botocore",
+        "celery", "click", "colorama",
+        "cryptography", "cv2",
+        "dotenv",
+        "httpx", "httpcore",
+        "jinja2", "jwt",
+        "kombu",
+        "multidict",
+        "numpy", "np",
+        "packaging", "paramiko", "passlib", "PIL", "pkg_resources",
+        "pydantic", "pymongo", "psycopg2", "psutil",
+        "setuptools", "six", "sqlalchemy",
+        "toml", "tomllib",
+        "tqdm", "twisted",
+        "ujson", "urllib3",
+        "voluptuous",
+        "werkzeug", "wtforms",
+        "yaml", "yarl",
+        "zope",
+        // ── Common test helpers ───────────────────────────────────────────────
+        "mock", "factory",
     ];
     const JS_ROOTS: &[&str] = &[
-        "react", "react-dom", "react-router", "next", "lodash", "underscore",
-        "jest", "vitest", "mocha", "chai", "sinon", "axios", "zod", "yup",
-        "rxjs", "immutable", "moment", "dayjs", "class-validator", "typeorm",
-        "prisma", "fs", "path", "http", "https", "url", "util", "stream",
-        "events", "crypto", "zlib", "buffer", "os", "process", "child_process",
-        "worker_threads", "node", "console", "assert", "querystring", "punycode",
+        // ── Node.js built-in modules ──────────────────────────────────────────
+        "fs", "path", "http", "https", "url", "util", "stream", "events",
+        "crypto", "zlib", "buffer", "os", "process", "child_process",
+        "worker_threads", "console", "assert", "querystring", "punycode",
+        "readline", "net", "tls", "dns", "dgram", "cluster", "domain",
+        "vm", "v8", "perf_hooks", "async_hooks", "inspector",
+        "timers", "module", "repl", "string_decoder",
+        // ── Popular npm packages ───────────────────────────────────────────────
+        "react", "react-dom", "react-router", "react-router-dom",
+        "next", "nuxt", "gatsby",
+        "vue", "svelte", "angular",
+        "lodash", "underscore", "ramda",
+        "jest", "vitest", "mocha", "chai", "sinon", "jasmine", "karma",
+        "testing-library", "supertest", "nock",
+        "axios", "got", "node-fetch", "ky", "superagent",
+        "express", "koa", "fastify", "hapi", "nestjs",
+        "zod", "yup", "joi", "ajv",
+        "rxjs", "mobx", "redux", "zustand", "jotai", "recoil",
+        "immutable", "immer",
+        "moment", "dayjs", "luxon", "date-fns",
+        "class-validator", "class-transformer",
+        "typeorm", "sequelize", "prisma", "knex", "mongoose",
+        "graphql", "apollo", "relay",
+        "socket.io", "ws",
+        "webpack", "vite", "rollup", "esbuild", "parcel",
+        "babel", "swc", "tsc",
+        "eslint", "prettier", "stylelint",
+        "tailwindcss", "styled-components", "emotion",
+        "d3", "chart.js", "echarts", "three",
+        "uuid", "nanoid", "cuid",
+        "dotenv", "config", "convict",
+        "sharp", "jimp",
+        "nodemailer", "sendgrid",
+        "aws-sdk", "firebase",
+        "node",
     ];
     const RUST_ROOTS: &[&str] = &[
-        "std", "core", "alloc", "proc_macro", "test", "serde", "tokio",
-        "anyhow", "thiserror", "clap", "rayon", "tracing", "log",
+        "std", "core", "alloc", "proc_macro", "test",
+        "serde", "serde_json", "serde_yaml",
+        "tokio", "async_std", "futures",
+        "anyhow", "thiserror", "miette",
+        "clap", "structopt",
+        "rayon", "crossbeam",
+        "tracing", "log", "env_logger",
+        "rusqlite", "sqlx", "diesel",
+        "reqwest", "hyper", "axum", "actix", "warp", "rocket",
+        "regex", "once_cell", "lazy_static",
+        "rand", "uuid", "chrono", "time",
+        "bytes", "http", "url",
+        "itertools", "either",
+        "parking_lot", "dashmap",
+        "prost", "tonic",
+        "nom", "pest", "combine",
+        "criterion", "proptest", "quickcheck",
     ];
 
     /// Python built-in functions and types that never exist as indexed nodes.
     /// These are bare calls: `len(x)`, `str(x)`, `isinstance(x, T)` etc.
     const PYTHON_BUILTINS: &[&str] = &[
+        // ── Core builtins ────────────────────────────────────────────────────
         "abs","all","any","ascii","bin","bool","breakpoint","bytearray","bytes",
         "callable","chr","classmethod","compile","complex","delattr","dict",
         "dir","divmod","enumerate","eval","exec","filter","float","format",
@@ -230,10 +310,37 @@ pub mod external {
         "pow","print","property","range","repr","reversed","round","set",
         "setattr","slice","sorted","staticmethod","str","sum","super","tuple",
         "type","vars","zip",
-        // Common test-only names that are never repo symbols
+        // ── Exceptions (bare raise / except patterns) ────────────────────────
+        "Exception","BaseException","ValueError","TypeError","KeyError",
+        "IndexError","AttributeError","ImportError","RuntimeError","StopIteration",
+        "NotImplementedError","PermissionError","FileNotFoundError","OSError",
+        "IOError","EnvironmentError","ArithmeticError","ZeroDivisionError",
+        "OverflowError","MemoryError","RecursionError","SystemExit","KeyboardInterrupt",
+        "GeneratorExit","AssertionError","BufferError","EOFError","ConnectionError",
+        "TimeoutError","UnicodeError","UnicodeDecodeError","UnicodeEncodeError",
+        "LookupError","NameError","UnboundLocalError","SyntaxError","IndentationError",
+        "TabError","SystemError","ReferenceError","Warning","UserWarning",
+        "DeprecationWarning","PendingDeprecationWarning","RuntimeWarning",
+        "FutureWarning","UnicodeWarning","BytesWarning","ResourceWarning",
+        // ── stdlib modules used as bare names ────────────────────────────────
+        "os","sys","re","json","math","time","datetime","date","timedelta",
+        "timezone","pathlib","subprocess","logging","collections","functools",
+        "itertools","contextlib","threading","multiprocessing","asyncio",
+        "socket","struct","copy","io","abc","warnings","hashlib","uuid",
+        "tempfile","shutil","glob","textwrap","inspect","traceback","types",
+        "string","random","queue","ctypes","platform","statistics","decimal",
+        "Decimal","fractions","secrets","weakref","gc","signal","atexit",
+        "unittest","pytest","dataclasses","enum","Enum","IntEnum","Flag",
+        "StringIO","BytesIO","Path","OrderedDict","defaultdict","Counter",
+        "namedtuple","deque","chain","partial","wraps","lru_cache",
+        // ── Common test/mock names ────────────────────────────────────────────
         "patch","Mock","MagicMock","AsyncMock","sentinel","call","ANY",
-        // Common HA / async patterns that resolve trivially as external
-        "timedelta","datetime","date","time","asyncio","aiohttp","voluptuous",
+        "mock","mocker","fixture","parametrize","mark","raises","warns",
+        "skipIf","skipUnless","skip","expectedFailure",
+        // ── aiohttp / async / HA patterns ────────────────────────────────────
+        "aiohttp","aiofiles","asyncio","voluptuous","attr","attrs",
+        // ── Common non-repo bare names ────────────────────────────────────────
+        "u","_","__","t","e","x","n","i","k","v","s","c","d","m","r",
     ];
     const PYTHON_TEST_ASSERTIONS: &[&str] = &[
         "assertAlmostEqual",
