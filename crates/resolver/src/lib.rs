@@ -319,8 +319,9 @@ pub fn resolve_edges_with_repo(
         }
 
         // Skip Python built-ins (len, str, isinstance, etc.) — these are never
-        // indexed nodes. Check before the more expensive external-module lookup.
-        if lang::external::is_python_builtin(&call_head) {
+        // indexed nodes. Only apply to Python files; other languages have their
+        // own built-in name spaces and may legitimately define these names.
+        if file_path.ends_with(".py") && lang::external::is_python_builtin(&call_head) {
             stats.external_skipped += 1;
             stats.dropped_builtin += 1;
             continue;
@@ -481,7 +482,10 @@ fn resolve_call(
         return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
     }
 
-    // Tier 2 & 3 bare-name fallbacks: skip for TypeScript (JSX noise).
+    // Tier 2 & 3 bare-name fallbacks.
+    // Skip for TypeScript/TSX: too many name collisions across packages/modules
+    // in TS codebases make same-package and global guesses unreliable.
+    // Plain JS/JSX files have fewer modules and benefit from the fallback.
     if !is_typescript_path(file_path) {
         // Tier 2: same-package unique match (0.80).
         match find_same_package_match(call_nodes, file_path, head, false) {
@@ -501,10 +505,10 @@ fn resolve_call(
 }
 
 fn is_typescript_path(file_path: &str) -> bool {
-        matches!(
-            Path::new(file_path).extension().and_then(|ext| ext.to_str()),
-            Some("ts" | "tsx")
-        )
+    matches!(
+        Path::new(file_path).extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "tsx")
+    )
 }
 
 // ---------------------------------------------------------------------------
