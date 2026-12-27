@@ -11,10 +11,11 @@
 # Benchmark result artifacts (raw edges only — keep scripts and CSVs)
 results/*.jsonl
 results/*.json
+results/bench_run_*/
+results/bench_phase*/
 
 pyproject.toml
 uv.lock
 .python-version
 src/verigraph
 
-results
