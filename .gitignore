@@ -13,6 +13,7 @@ results/*.jsonl
 results/*.json
 results/bench_run_*/
 results/bench_phase*/
+results/
 
 pyproject.toml
 uv.lock
