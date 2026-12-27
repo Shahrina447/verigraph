@@ -659,11 +659,13 @@ fn trace_direction(
         let sql = if direction == "inbound" {
             format!("SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.src_id
-             WHERE e.dst_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1")
+             WHERE e.dst_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1
+               AND e.confidence >= 0.80")
         } else {
             format!("SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.dst_id
-             WHERE e.src_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1")
+             WHERE e.src_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1
+               AND e.confidence >= 0.80")
         };
 
         let mut stmt = conn.prepare(&sql)?;

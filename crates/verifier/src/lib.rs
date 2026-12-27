@@ -99,7 +99,8 @@ pub fn verify_python_file(
                 let mut caller_stmt = conn.prepare(
                     "SELECT e.src_id, n.file_path, e.call_line
                      FROM edges e JOIN nodes n ON n.id = e.src_id
-                     WHERE e.dst_id = ?1 AND e.kind = 'calls'",
+                     WHERE e.dst_id = ?1 AND e.kind = 'calls'
+                       AND e.confidence >= 0.80",
                 )?;
                 let callers = caller_stmt.query_map(params![node_id], |r| {
                     Ok(BrokenCaller {
@@ -118,7 +119,8 @@ pub fn verify_python_file(
                 let mut caller_stmt = conn.prepare(
                     "SELECT e.src_id, n.file_path, e.call_line
                      FROM edges e JOIN nodes n ON n.id = e.src_id
-                     WHERE e.dst_id = ?1 AND e.kind = 'calls'",
+                     WHERE e.dst_id = ?1 AND e.kind = 'calls'
+                       AND e.confidence >= 0.80",
                 )?;
                 let callers_at_risk: Vec<BrokenCaller> = caller_stmt
                     .query_map(params![node_id], |r| {

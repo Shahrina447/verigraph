@@ -148,8 +148,24 @@ pub mod kinds {
     pub const TIER_AST_SCOPE: &str = "ast_scope";
     pub const TIER_SCIP: &str = "scip";
 
-    pub const CONF_AST_SCOPE: f64 = 0.9;
+    /// Confidence tiers for call-edge resolution, from strongest to weakest.
+    ///
+    /// These are stored in `edges.confidence` and exposed through the MCP
+    /// search/slice tools so agents and the verifier can filter by reliability.
+    ///
+    /// | Tier | Meaning |
+    /// |------|---------|
+    /// | 1.0  | SCIP compiler-resolved (ground truth) |
+    /// | 0.95 | Exact same-file or import-bound match (direct definition) |
+    /// | 0.90 | Typed-receiver match (annotation inference resolved the type) |
+    /// | 0.80 | Same-package unique match (directory-scoped) |
+    /// | 0.50 | Global unique bare-name fallback (weakest; repo-wide unique) |
     pub const CONF_SCIP: f64 = 1.0;
+    pub const CONF_EXACT: f64 = 0.95;    // same-file / import-bound exact match
+    pub const CONF_AST_SCOPE: f64 = 0.95; // alias kept for existing callers
+    pub const CONF_TYPED: f64 = 0.90;    // typed-receiver / annotation match
+    pub const CONF_PKG: f64 = 0.80;      // same-package unique match
+    pub const CONF_GLOBAL: f64 = 0.50;   // global unique bare-name fallback
 }
 
 // ---------------------------------------------------------------------------

@@ -42,7 +42,7 @@ struct CallNodeIndex {
 }
 
 enum CallResolution {
-    Resolved(String),
+    Resolved(String, f64), // (node_id, confidence)
     Dropped {
         ambiguous: bool,
         unknown_receiver: bool,
@@ -339,7 +339,7 @@ pub fn resolve_edges_with_repo(
             enclosing_class.as_deref(),
         )?;
         match resolution {
-            CallResolution::Resolved(dst_id) => {
+            CallResolution::Resolved(dst_id, confidence) => {
                 db_rows::insert_edge(
                     conn,
                     db_rows::EdgeInput {
@@ -348,7 +348,7 @@ pub fn resolve_edges_with_repo(
                         kind: kinds::EDGE_CALLS,
                         call_line: Some(line),
                         call_expr: Some(&raw_symbol),
-                        confidence: kinds::CONF_AST_SCOPE,
+                        confidence,
                         source_tier: kinds::TIER_AST_SCOPE,
                     },
                 )?;
@@ -393,29 +393,24 @@ fn resolve_call(
     };
     let mut ambiguous = false;
 
-    // self.method() / cls.method() / this.method()
+    // ── Tier 1: self/cls/this — exact class method or inherited method ────────
+    // Confidence 0.95: receiver type is known from enclosing class definition.
     if matches!(head, "self" | "cls" | "this") {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             let bare = method.split('.').next().unwrap_or(method);
 
-            // Direct method on this class
             if let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{bare}")) {
-                return Ok(CallResolution::Resolved(id));
+                return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
             }
-            // Walk inheritance chain
             if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, bare)? {
-                return Ok(CallResolution::Resolved(id));
+                return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
             }
-            // Chained: self.attr.method() — `bare` is an attribute, `method` has more segments.
-            // Try resolving `self.attr` as an imported type annotation, then look up method.
+            // Chained: self.field.method() — resolve via field type annotation.
             if method.contains('.') {
-                // e.g. self.coordinator.async_request_refresh
-                // → coordinator is a field, next segment is the method
                 let segs: Vec<&str> = method.split('.').collect();
                 if segs.len() >= 2 {
                     let field_name = segs[0];
                     let chained_method = segs[segs.len() - 1];
-                    // Look up `FieldType.method` by scanning type annotations in this file
                     if let Some(id) = resolve_self_field_method(
                         conn,
                         call_nodes,
@@ -424,91 +419,85 @@ fn resolve_call(
                         field_name,
                         chained_method,
                     )? {
-                        return Ok(CallResolution::Resolved(id));
+                        // Confidence 0.90: field type inferred from annotation,
+                        // not directly declared as the receiver.
+                        return Ok(CallResolution::Resolved(id, kinds::CONF_TYPED));
                     }
                 }
             }
         }
-        return Ok(CallResolution::Dropped {
-            ambiguous: false,
-            unknown_receiver: true,
-        });
+        return Ok(CallResolution::Dropped { ambiguous: false, unknown_receiver: true });
     }
 
-    // super().method()
+    // ── Tier 1: super().method() — walk inheritance chain ────────────────────
     if head.starts_with("super(") {
         if let (Some(method), Some(class_name)) = (attr, enclosing_class) {
             let bare = method.split('.').next().unwrap_or(method);
             if let Some(id) = find_in_parents(conn, call_nodes, file_path, class_name, bare)? {
-                return Ok(CallResolution::Resolved(id));
+                return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
             }
         }
-        return Ok(CallResolution::Dropped {
-            ambiguous: false,
-            unknown_receiver: true,
-        });
+        return Ok(CallResolution::Dropped { ambiguous: false, unknown_receiver: true });
     }
 
     if let Some(method) = attr {
-        // Same-file class-qualified call (incl. receiver inference output).
         let bare = method.split('.').next().unwrap_or(method);
+
+        // Tier 1: same-file class-qualified call — exact match.
         if let Some(id) = call_nodes.find(file_path, &format!("{head}.{bare}")) {
-                return Ok(CallResolution::Resolved(id));
+            return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
         }
+        // Tier 1: same-file inherited method.
         if let Some(id) = find_in_parents(conn, call_nodes, file_path, head, bare)? {
-                return Ok(CallResolution::Resolved(id));
+            return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
         }
-        // Module-qualified / imported class-method call.
+        // Tier 1: module-qualified / imported class-method call.
         if let Some(id) = find_imported_target(conn, index, file_path, head, Some(method))? {
-                return Ok(CallResolution::Resolved(id));
+            return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
         }
-            // Method calls only use an exact qualified key; a bare-name fallback
-            // could bind an unrelated method on another receiver.
+        // Tier 2: same-package qualified match.
         let method_sym = format!("{head}.{bare}");
-            match find_same_package_match(call_nodes, file_path, &method_sym, true) {
-                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
-                Some(None) => ambiguous = true,
-                None => {}
+        match find_same_package_match(call_nodes, file_path, &method_sym, true) {
+            Some(Some(id)) => return Ok(CallResolution::Resolved(id, kinds::CONF_PKG)),
+            Some(None) => ambiguous = true,
+            None => {}
         }
-            return Ok(CallResolution::Dropped {
-                ambiguous,
-                unknown_receiver: true,
-            });
+        return Ok(CallResolution::Dropped { ambiguous, unknown_receiver: true });
     }
 
-    // Bare call: enclosing class method, then module-level symbol, then imports,
-    // then same-package unique match, then global unique-or-drop.
+    // ── Bare call resolution — in priority / confidence order ─────────────────
+
+    // Tier 1: enclosing class method (same-file exact).
     if let Some(class_name) = enclosing_class
         && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
-                return Ok(CallResolution::Resolved(id));
+            return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
         }
+    // Tier 1: same-file module-level symbol.
     if let Some(id) = call_nodes.find(file_path, head) {
-            return Ok(CallResolution::Resolved(id));
+        return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
     }
-    // Step 3: explicit imports
+    // Tier 1: explicit import — the import resolved the type unambiguously.
     if let Some(id) = find_imported_target(conn, index, file_path, head, None)? {
-            return Ok(CallResolution::Resolved(id));
+        return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
     }
-        // Bare-name guesses are useful for Python package layouts, but weak in
-        // TypeScript where local values and JSX names are not reliably distinguished.
-        if !is_typescript_path(file_path) {
-            // Same-package fallback supports HA-style integration layouts.
-            match find_same_package_match(call_nodes, file_path, head, false) {
-                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
-                Some(None) => ambiguous = true,
-                None => {}
-            }
-            // A repository-wide unique name is the weakest fallback.
-            match find_global_match(call_nodes, head) {
-                Some(Some(id)) => return Ok(CallResolution::Resolved(id)),
-                Some(None) => ambiguous = true,
-                None => {}
-            }
+
+    // Tier 2 & 3 bare-name fallbacks: skip for TypeScript (JSX noise).
+    if !is_typescript_path(file_path) {
+        // Tier 2: same-package unique match (0.80).
+        match find_same_package_match(call_nodes, file_path, head, false) {
+            Some(Some(id)) => return Ok(CallResolution::Resolved(id, kinds::CONF_PKG)),
+            Some(None) => ambiguous = true,
+            None => {}
         }
-        Ok(CallResolution::Dropped {
-            ambiguous,
-            unknown_receiver: false,
-        })
+        // Tier 3: global unique bare-name fallback (0.50).
+        match find_global_match(call_nodes, head) {
+            Some(Some(id)) => return Ok(CallResolution::Resolved(id, kinds::CONF_GLOBAL)),
+            Some(None) => ambiguous = true,
+            None => {}
+        }
+    }
+
+    Ok(CallResolution::Dropped { ambiguous, unknown_receiver: false })
 }
 
 fn is_typescript_path(file_path: &str) -> bool {
