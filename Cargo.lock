@@ -3386,10 +3386,14 @@ name = "verifier"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "graphdb",
+ "indexer",
  "rusqlite",
  "serde",
  "tree-sitter",
+ "tree-sitter-javascript",
  "tree-sitter-python",
+ "tree-sitter-typescript",
 ]
 
 [[package]]

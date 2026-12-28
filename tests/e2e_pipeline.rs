@@ -71,10 +71,15 @@ fn e2e_index_resolve_fts_and_verify() {
     )
     .unwrap();
 
-    let report = verifier::verify_python_file(&conn, &repo, "pkg/shared.py").unwrap();
+    let report = verifier::verify_file(&conn, &repo, "pkg/shared.py").unwrap();
     assert!(
-        !report.passed || !report.broken_callers.is_empty() || !report.removed_symbols.is_empty(),
-        "expected verifier to flag removed helper() referenced by caller.py"
+        report.status == "fail"
+            && report.diagnostics.iter().any(|d| {
+                matches!(d.kind.as_str(), "removed_callee" | "renamed_export")
+                    && d.file.ends_with("caller.py")
+            }),
+        "expected verifier to flag removed helper() referenced by caller.py, got {:?}",
+        report.diagnostics
     );
 
     // 4. Re-index and verify FTS has no stale row for 'helper'

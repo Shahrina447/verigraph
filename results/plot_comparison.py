@@ -25,7 +25,6 @@ LATENCY_COLORS = {
     "Latency p99": "#065F46",
 }
 
-
 def add_bar_labels(ax, rects, fmt="{:.1f}", fontsize=7.5, y_offset=1.5):
     for rect in rects:
         h = rect.get_height()

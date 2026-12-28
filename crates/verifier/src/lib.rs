@@ -1,258 +1,934 @@
-use anyhow::Result;
-use rusqlite::{params, Connection};
+use anyhow::{Context, Result, bail};
+use graphdb::rows::{ImportRow, NodeRow};
+use indexer::parse_file;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-use tree_sitter::{Node, Parser};
+use std::path::{Component, Path};
+use std::time::Instant;
+use tree_sitter::{Language, Node, Parser};
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SyntaxIssue {
-    pub line: usize,
-    pub column: usize,
-    pub kind: String, // "ERROR" or "MISSING"
-    pub snippet: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BrokenCaller {
-    pub caller_id: String,
-    pub caller_file: String,
-    pub call_line: i64,
-    pub missing_symbol: String,
-}
-
-/// A symbol whose signature changed (parameter list differs from what's indexed).
-#[derive(Debug, Clone, Serialize)]
-pub struct SignatureChange {
+pub struct Diagnostic {
+    pub kind: String,
+    pub file: String,
+    pub line: i64,
     pub symbol: String,
-    pub old_sig: String,
-    pub new_sig: String,
-    pub callers_at_risk: Vec<BrokenCaller>,
+    pub expected: String,
+    pub actual: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VerificationReport {
-    pub file_path: String,
-    pub passed: bool,
-    pub syntax_errors: Vec<SyntaxIssue>,
-    pub removed_symbols: Vec<String>,
-    pub broken_callers: Vec<BrokenCaller>,
-    pub signature_changes: Vec<SignatureChange>,
+    pub status: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub latency_ms: f64,
 }
 
-/// Fast local post-edit verification gate for a Python file.
-/// 1. Parses with tree-sitter-python and collects syntax errors.
-/// 2. Detects removed symbols and finds their broken callers.
-/// 3. Detects signature changes (renamed/added/removed params) and flags callers at risk.
-pub fn verify_python_file(
+/// Re-parse one edited file and compare it with the live graph snapshot.
+/// The indexed database is read-only here: edits are checked without mutating
+/// the repository-wide index.
+pub fn verify_file(
     conn: &Connection,
     repo_root: &Path,
     rel_path: &str,
 ) -> Result<VerificationReport> {
-    let full_path = repo_root.join(rel_path);
-    let source = fs::read_to_string(&full_path)?;
+    let started = Instant::now();
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        bail!("file_path must be a normalized path relative to the repository");
+    }
 
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
-    let tree = parser
-        .parse(&source, None)
-        .ok_or_else(|| anyhow::anyhow!("tree-sitter failed to parse {}", rel_path))?;
+    let full_path = repo_root.join(rel);
+    let source =
+        fs::read(&full_path).with_context(|| format!("reading {}", full_path.display()))?;
+    let parsed =
+        parse_file(rel_path, &source).with_context(|| format!("parsing edited file {rel_path}"))?;
 
-    // 1. Collect syntax errors
-    let mut syntax_errors = Vec::new();
-    collect_syntax_errors(tree.root_node(), source.as_bytes(), &mut syntax_errors);
+    let indexed = load_indexed_nodes(conn, rel_path)?;
+    let indexed_imports = load_indexed_imports(conn, rel_path)?;
+    let mut diagnostics = Vec::new();
 
-    // 2. Collect current definitions: name → signature string
-    let mut current_defs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    collect_definitions(tree.root_node(), source.as_bytes(), None, &mut current_defs);
-
-    // 3. Load indexed nodes for this file
-    let mut stmt = conn.prepare(
-        "SELECT id, qualified_name, kb_l0_sig FROM nodes
-         WHERE file_path = ?1 AND kind IN ('func', 'class')",
-    )?;
-    let indexed: Vec<(String, String, String)> = stmt
-        .query_map(params![rel_path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut removed_symbols = Vec::new();
-    let mut broken_callers = Vec::new();
-    let mut signature_changes = Vec::new();
-
-    for (node_id, qname, old_sig) in indexed {
-        let short_name = qname.rsplit('.').next().unwrap_or(&qname).to_string();
-        let class_and_method: String = {
-            let parts: Vec<&str> = qname.rsplitn(3, '.').take(2).collect();
-            parts.into_iter().rev().collect::<Vec<_>>().join(".")
-        };
-
-        // Find if the symbol still exists under any of its name variants
-        let new_sig = current_defs.get(&qname)
-            .or_else(|| current_defs.get(&class_and_method))
-            .or_else(|| current_defs.get(&short_name))
-            .cloned();
-
-        match new_sig {
-            None => {
-                // Symbol was removed — find broken callers
-                removed_symbols.push(qname.clone());
-                let mut caller_stmt = conn.prepare(
-                    "SELECT e.src_id, n.file_path, e.call_line
-                     FROM edges e JOIN nodes n ON n.id = e.src_id
-                     WHERE e.dst_id = ?1 AND e.kind = 'calls'
-                       AND e.confidence >= 0.80",
-                )?;
-                let callers = caller_stmt.query_map(params![node_id], |r| {
-                    Ok(BrokenCaller {
-                        caller_id: r.get(0)?,
-                        caller_file: r.get(1)?,
-                        call_line: r.get(2)?,
-                        missing_symbol: qname.clone(),
-                    })
-                })?;
-                for c in callers {
-                    broken_callers.push(c?);
-                }
-            }
-            Some(sig) if sig != old_sig && !old_sig.is_empty() => {
-                // Symbol still exists but signature changed — flag callers at risk
-                let mut caller_stmt = conn.prepare(
-                    "SELECT e.src_id, n.file_path, e.call_line
-                     FROM edges e JOIN nodes n ON n.id = e.src_id
-                     WHERE e.dst_id = ?1 AND e.kind = 'calls'
-                       AND e.confidence >= 0.80",
-                )?;
-                let callers_at_risk: Vec<BrokenCaller> = caller_stmt
-                    .query_map(params![node_id], |r| {
-                        Ok(BrokenCaller {
-                            caller_id: r.get(0)?,
-                            caller_file: r.get(1)?,
-                            call_line: r.get(2)?,
-                            missing_symbol: qname.clone(),
-                        })
-                    })?
-                    .filter_map(|r| r.ok())
-                    .collect();
-
-                if !callers_at_risk.is_empty() {
-                    signature_changes.push(SignatureChange {
-                        symbol: qname.clone(),
-                        old_sig,
-                        new_sig: sig,
-                        callers_at_risk,
-                    });
-                }
-            }
-            _ => {}
+    if parsed.has_parse_error {
+        let syntax_errors = syntax_error_locations(rel_path, &source)?;
+        if syntax_errors.is_empty() {
+            diagnostics.push(Diagnostic {
+                kind: "syntax_error".into(),
+                file: rel_path.into(),
+                line: 1,
+                symbol: String::new(),
+                expected: "syntactically valid source".into(),
+                actual: "parser reported an error".into(),
+                message: "The edited file contains a syntax error.".into(),
+            });
+        } else {
+            diagnostics.extend(
+                syntax_errors
+                    .into_iter()
+                    .map(|(line, kind, snippet)| Diagnostic {
+                        kind: "syntax_error".into(),
+                        file: rel_path.into(),
+                        line,
+                        symbol: String::new(),
+                        expected: "syntactically valid source".into(),
+                        actual: format!("{kind}: {snippet}"),
+                        message: "The edited file contains a syntax error.".into(),
+                    }),
+            );
         }
     }
 
-    let passed = verification_passed(
-        &syntax_errors,
-        &removed_symbols,
-        &broken_callers,
-        &signature_changes,
-    );
+    let current_by_id: HashMap<&str, &NodeRow> =
+        parsed.nodes().iter().map(|n| (n.id.as_str(), n)).collect();
+    let current_nodes = parsed.nodes();
+    let indexed_ids: HashSet<&str> = indexed.iter().map(|node| node.id.as_str()).collect();
 
+    for old in &indexed {
+        if current_by_id.contains_key(old.id.as_str()) {
+            continue;
+        }
+
+        let renamed = find_renamed_symbol(old, current_nodes, &indexed_ids);
+        let kind = if renamed.is_some() {
+            "renamed_export"
+        } else {
+            "removed_callee"
+        };
+        let replacement = renamed.map(|n| n.name.as_str());
+        let dependents = load_dependents(conn, &old.id)?;
+        if dependents.is_empty() {
+            diagnostics.push(Diagnostic {
+                kind: kind.into(),
+                file: rel_path.into(),
+                line: old.start_line,
+                symbol: old.name.clone(),
+                expected: old.name.clone(),
+                actual: replacement.unwrap_or("removed").to_string(),
+                message: format!(
+                    "{} '{}' no longer exists under its indexed name.",
+                    if renamed.is_some() {
+                        "Export"
+                    } else {
+                        "Callee"
+                    },
+                    old.name
+                ),
+            });
+        } else {
+            for dependent in dependents {
+                diagnostics.push(Diagnostic {
+                    kind: kind.into(),
+                    file: dependent.file,
+                    line: dependent.line,
+                    symbol: old.name.clone(),
+                    expected: old.name.clone(),
+                    actual: replacement.unwrap_or("removed").to_string(),
+                    message: if let Some(new_name) = replacement {
+                        format!(
+                            "Call or import still references renamed symbol '{}'; current name is '{new_name}'.",
+                            old.name
+                        )
+                    } else {
+                        format!("Call or import still references removed symbol '{}'.", old.name)
+                    },
+                });
+            }
+        }
+        continue;
+    }
+
+    for old in &indexed {
+        let Some(current) = current_by_id.get(old.id.as_str()) else {
+            continue;
+        };
+        if old.kb_l0_sig == current.kb_l0_sig {
+            continue;
+        }
+        let Some((old_required, old_max)) = signature_arity(&old.kb_l0_sig) else {
+            continue;
+        };
+        let Some((new_required, new_max)) = signature_arity(&current.kb_l0_sig) else {
+            continue;
+        };
+        if (old_required, old_max) == (new_required, new_max) {
+            continue;
+        }
+
+        for dependent in load_call_sites(conn, &old.id)? {
+            let Some(actual) = call_argument_count_at_site(repo_root, &dependent, &old.name)?
+            else {
+                continue;
+            };
+            let was_compatible =
+                actual >= old_required && old_max.map_or(true, |max| actual <= max);
+            let is_compatible = actual >= new_required && new_max.map_or(true, |max| actual <= max);
+            if was_compatible && !is_compatible {
+                diagnostics.push(Diagnostic {
+                    kind: "arity_mismatch".into(),
+                    file: dependent.file,
+                    line: dependent.line,
+                    symbol: old.name.clone(),
+                    expected: format_arity(new_required, new_max),
+                    actual: actual.to_string(),
+                    message: format!(
+                        "Call to '{}' supplies {actual} argument(s), but the edited signature requires {}.",
+                        old.name,
+                        format_arity(new_required, new_max)
+                    ),
+                });
+            }
+        }
+    }
+
+    let baseline_imports: HashSet<(String, Option<String>, Option<String>)> =
+        indexed_imports.iter().map(import_key).collect();
+    for import in parsed.imports() {
+        if baseline_imports.contains(&import_key(import)) {
+            continue;
+        }
+        if let Some(message) = validate_local_import(conn, rel_path, import)? {
+            diagnostics.push(Diagnostic {
+                kind: "broken_import".into(),
+                file: rel_path.into(),
+                line: import.line,
+                symbol: import
+                    .symbol_name
+                    .clone()
+                    .unwrap_or_else(|| import.module_path.clone()),
+                expected: "existing local module and symbol".into(),
+                actual: format!(
+                    "{}{}",
+                    import.module_path,
+                    import
+                        .symbol_name
+                        .as_deref()
+                        .map(|symbol| format!("::{symbol}"))
+                        .unwrap_or_default()
+                ),
+                message,
+            });
+        }
+    }
+
+    deduplicate_diagnostics(&mut diagnostics);
     Ok(VerificationReport {
-        file_path: rel_path.to_string(),
-        passed,
-        syntax_errors,
-        removed_symbols,
-        broken_callers,
-        signature_changes,
+        status: if diagnostics.is_empty() {
+            "pass"
+        } else {
+            "fail"
+        }
+        .into(),
+        diagnostics,
+        latency_ms: started.elapsed().as_secs_f64() * 1_000.0,
     })
 }
 
-fn collect_syntax_errors(node: Node<'_>, src: &[u8], out: &mut Vec<SyntaxIssue>) {
+struct IndexedNode {
+    id: String,
+    kind: String,
+    name: String,
+    start_line: i64,
+    kb_l0_sig: String,
+}
+
+fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, name, start_line, kb_l0_sig
+         FROM nodes WHERE file_path = ?1
+           AND kind IN ('func', 'class', 'interface', 'type')",
+    )?;
+    Ok(stmt
+        .query_map(params![file], |row| {
+            Ok(IndexedNode {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                start_line: row.get(3)?,
+                kb_l0_sig: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn load_indexed_imports(conn: &Connection, file: &str) -> Result<Vec<ImportRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
+         FROM imports WHERE file_path = ?1",
+    )?;
+    Ok(stmt
+        .query_map(params![file], |row| {
+            Ok(ImportRow {
+                module_path: row.get(0)?,
+                symbol_name: row.get(1)?,
+                alias: row.get(2)?,
+                is_wildcard: row.get::<_, i64>(3)? != 0,
+                is_reexport: row.get::<_, i64>(4)? != 0,
+                line: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+struct Dependent {
+    file: String,
+    line: i64,
+}
+
+fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT n.file_path, cs.call_line
+         FROM edge_call_sites cs
+         JOIN edges e ON e.src_id = cs.src_id AND e.dst_id = cs.dst_id AND e.kind = cs.kind
+         JOIN nodes n ON n.id = cs.src_id
+         WHERE cs.dst_id = ?1 AND cs.kind = 'calls' AND e.confidence >= 0.80
+         UNION
+         SELECT i.file_path, i.line
+         FROM imports i WHERE i.resolved_node_id = ?1",
+    )?;
+    Ok(stmt
+        .query_map(params![node_id], |row| {
+            Ok(Dependent {
+                file: row.get(0)?,
+                line: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn load_call_sites(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
+    let mut stmt = conn.prepare(
+        "SELECT n.file_path, cs.call_line
+         FROM edge_call_sites cs
+         JOIN edges e ON e.src_id = cs.src_id AND e.dst_id = cs.dst_id AND e.kind = cs.kind
+         JOIN nodes n ON n.id = cs.src_id
+         WHERE cs.dst_id = ?1 AND cs.kind = 'calls' AND e.confidence >= 0.80",
+    )?;
+    Ok(stmt
+        .query_map(params![node_id], |row| {
+            Ok(Dependent {
+                file: row.get(0)?,
+                line: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn find_renamed_symbol<'a>(
+    old: &IndexedNode,
+    current: &'a [NodeRow],
+    indexed_ids: &HashSet<&str>,
+) -> Option<&'a NodeRow> {
+    let normalized = normalize_signature(&old.kb_l0_sig, &old.name);
+    let matches: Vec<_> = current
+        .iter()
+        .filter(|node| {
+            !indexed_ids.contains(node.id.as_str())
+                && node.kind == old.kind
+                && normalize_signature(&node.kb_l0_sig, &node.name) == normalized
+        })
+        .collect();
+    (matches.len() == 1).then(|| matches[0])
+}
+
+fn normalize_signature(signature: &str, name: &str) -> String {
+    if name.is_empty() {
+        return signature.to_string();
+    }
+    let Some(index) = signature.find(name) else {
+        return signature.to_string();
+    };
+    let before_ok = index == 0
+        || !signature.as_bytes()[index - 1].is_ascii_alphanumeric()
+            && signature.as_bytes()[index - 1] != b'_';
+    let after = index + name.len();
+    let after_ok = after == signature.len()
+        || !signature.as_bytes()[after].is_ascii_alphanumeric()
+            && signature.as_bytes()[after] != b'_';
+    if before_ok && after_ok {
+        format!("{}<symbol>{}", &signature[..index], &signature[after..])
+    } else {
+        signature.to_string()
+    }
+}
+
+fn signature_arity(signature: &str) -> Option<(usize, Option<usize>)> {
+    let open = signature.find('(')?;
+    let close = matching_paren(signature, open)?;
+    let params = &signature[open + 1..close];
+    let mut required = 0;
+    let mut total = 0;
+    let mut variadic = false;
+    for parameter in split_top_level(params, ',') {
+        let parameter = parameter.trim();
+        if parameter.is_empty() || parameter == "/" || parameter == "*" {
+            continue;
+        }
+        let parameter_name = parameter
+            .split([':', '=', '?'])
+            .next()
+            .unwrap_or(parameter)
+            .trim()
+            .trim_start_matches('*');
+        if parameter_name == "self" || parameter_name == "cls" {
+            continue;
+        }
+        if parameter.starts_with("**") || parameter.starts_with("...") {
+            variadic = true;
+            continue;
+        }
+        let optional =
+            parameter.starts_with('*') || parameter.contains('=') || parameter.contains('?');
+        total += 1;
+        if !optional {
+            required += 1;
+        }
+    }
+    Some((required, if variadic { None } else { Some(total) }))
+}
+
+#[cfg(test)]
+fn call_argument_count(expression: &str) -> Option<usize> {
+    let open = expression.find('(')?;
+    let close = matching_paren(expression, open)?;
+    let args = expression[open + 1..close].trim();
+    if args.is_empty() {
+        return Some(0);
+    }
+    Some(split_top_level(args, ',').len())
+}
+
+fn call_argument_count_at_site(
+    repo_root: &Path,
+    site: &Dependent,
+    symbol: &str,
+) -> Result<Option<usize>> {
+    let path = Path::new(&site.file);
+    let Some(language) = language_for_path(path) else {
+        return Ok(None);
+    };
+    let source = fs::read(repo_root.join(path))
+        .with_context(|| format!("reading dependent call-site file {}", path.display()))?;
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let Some(tree) = parser.parse(&source, None) else {
+        return Ok(None);
+    };
+    Ok(find_call_argument_count(
+        tree.root_node(),
+        &source,
+        site.line as usize,
+        symbol,
+    ))
+}
+
+fn language_for_path(path: &Path) -> Option<Language> {
+    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
+        "py" => Some(tree_sitter_python::LANGUAGE.into()),
+        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        "tsx" | "jsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        "js" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        _ => None,
+    }
+}
+
+fn syntax_error_locations(file: &str, source: &[u8]) -> Result<Vec<(i64, String, String)>> {
+    let Some(language) = language_for_path(Path::new(file)) else {
+        return Ok(Vec::new());
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let Some(tree) = parser.parse(source, None) else {
+        return Ok(Vec::new());
+    };
+    let mut errors = Vec::new();
+    collect_syntax_errors(tree.root_node(), source, &mut errors);
+    Ok(errors)
+}
+
+fn collect_syntax_errors(node: Node<'_>, source: &[u8], output: &mut Vec<(i64, String, String)>) {
     if node.is_error() || node.is_missing() {
-        let pos = node.start_position();
-        let snippet = node.utf8_text(src).unwrap_or("").lines().next()
-            .unwrap_or("").trim().to_string();
-        out.push(SyntaxIssue {
-            line: pos.row + 1,
-            column: pos.column + 1,
-            kind: if node.is_missing() { "MISSING" } else { "ERROR" }.to_string(),
-            snippet,
-        });
+        let kind = if node.is_missing() {
+            "MISSING"
+        } else {
+            "ERROR"
+        }
+        .to_string();
+        let snippet = node
+            .utf8_text(source)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        output.push((node.start_position().row as i64 + 1, kind, snippet));
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_syntax_errors(child, src, out);
+        collect_syntax_errors(child, source, output);
     }
 }
 
-/// Collect definitions: map from name variant → first-line signature.
-fn collect_definitions(
+fn find_call_argument_count(
     node: Node<'_>,
-    src: &[u8],
-    enclosing_class: Option<&str>,
-    out: &mut std::collections::HashMap<String, String>,
-) {
-    match node.kind() {
-        "class_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && let Ok(class_name) = name_node.utf8_text(src) {
-                    let sig = first_line(node, src);
-                    out.insert(class_name.to_string(), sig);
-                    if let Some(body) = node.child_by_field_name("body") {
-                        let mut cursor = body.walk();
-                        for child in body.children(&mut cursor) {
-                            collect_definitions(child, src, Some(class_name), out);
-                        }
-                    }
-                    return;
-                }
-        }
-        "function_definition" | "async_function_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && let Ok(fn_name) = name_node.utf8_text(src) {
-                    let sig = first_line(node, src);
-                    if let Some(cls) = enclosing_class {
-                        out.insert(format!("{}.{}", cls, fn_name), sig);
-                    } else {
-                        out.insert(fn_name.to_string(), sig);
-                    }
-                }
-        }
-        "decorated_definition" => {
-            if let Some(def) = node.child_by_field_name("definition") {
-                collect_definitions(def, src, enclosing_class, out);
-                return;
+    source: &[u8],
+    line: usize,
+    symbol: &str,
+) -> Option<usize> {
+    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
+        if let Some(function) = node.child_by_field_name("function")
+            && let Ok(function_name) = function.utf8_text(source)
+        {
+            let called_name = function_name.trim().rsplit(['.', ':']).next()?;
+            if called_name == symbol
+                && let Some(arguments) = node.child_by_field_name("arguments")
+            {
+                return Some(arguments.named_child_count());
             }
         }
-        _ => {}
     }
+
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_definitions(child, src, enclosing_class, out);
+        if let Some(count) = find_call_argument_count(child, source, line, symbol) {
+            return Some(count);
+        }
+    }
+    None
+}
+
+fn matching_paren(value: &str, open: usize) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate().skip(open) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            quote = Some(byte);
+        } else if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level(value: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    let mut angles = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' || ch == '`' {
+            quote = Some(ch);
+            continue;
+        }
+        match ch {
+            '(' => parens += 1,
+            ')' => parens = parens.saturating_sub(1),
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            '{' => braces += 1,
+            '}' => braces = braces.saturating_sub(1),
+            '<' => angles += 1,
+            '>' => angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        if ch == separator && parens == 0 && brackets == 0 && braces == 0 && angles == 0 {
+            parts.push(&value[start..index]);
+            start = index + ch.len_utf8();
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn format_arity(required: usize, maximum: Option<usize>) -> String {
+    match maximum {
+        Some(max) if required == max => required.to_string(),
+        Some(max) => format!("{required}..={max}"),
+        None => format!("at least {required}"),
     }
 }
 
-fn first_line(node: Node<'_>, src: &[u8]) -> String {
-    node.utf8_text(src).unwrap_or("").lines().next()
-        .unwrap_or("").trim().to_string()
+fn import_key(import: &ImportRow) -> (String, Option<String>, Option<String>) {
+    (
+        import.module_path.clone(),
+        import.symbol_name.clone(),
+        import.alias.clone(),
+    )
 }
 
-fn verification_passed(
-    syntax_errors: &[SyntaxIssue],
-    removed_symbols: &[String],
-    broken_callers: &[BrokenCaller],
-    signature_changes: &[SignatureChange],
-) -> bool {
-    syntax_errors.is_empty()
-        && removed_symbols.is_empty()
-        && broken_callers.is_empty()
-        && signature_changes.is_empty()
+fn validate_local_import(
+    conn: &Connection,
+    edited_file: &str,
+    import: &ImportRow,
+) -> Result<Option<String>> {
+    let module = import.module_path.trim();
+    let is_relative = module.starts_with('.');
+
+    let files = local_module_files(conn, edited_file, module, is_relative)?;
+    if files.is_empty() {
+        let is_local_python = Path::new(edited_file)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            == Some("py")
+            && python_module_is_local(conn, module)?;
+        if is_relative || is_local_python {
+            return Ok(Some(format!(
+                "Local module '{}' does not exist in the indexed repository.",
+                module
+            )));
+        }
+        return Ok(None);
+    }
+
+    if let Some(symbol) = import.symbol_name.as_deref()
+        && !import.is_wildcard
+    {
+        let mut stmt =
+            conn.prepare("SELECT EXISTS(SELECT 1 FROM nodes WHERE file_path = ?1 AND name = ?2)")?;
+        let mut exists = false;
+        for file in files {
+            exists |= stmt.query_row(params![file, symbol], |row| row.get::<_, bool>(0))?;
+        }
+        if !exists {
+            return Ok(Some(format!(
+                "Local module '{}' exists, but does not define imported symbol '{}'.",
+                module, symbol
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn python_module_is_local(conn: &Connection, module: &str) -> Result<bool> {
+    let path = module.trim_start_matches('.').replace('.', "/");
+    let Some(top_level) = path.split('/').next().filter(|part| !part.is_empty()) else {
+        return Ok(false);
+    };
+    let exact = format!("{top_level}.py");
+    let prefix = format!("{top_level}/%");
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE file_path = ?1 OR file_path LIKE ?2)",
+        params![exact, prefix],
+        |row| row.get(0),
+    )?)
+}
+
+fn local_module_files(
+    conn: &Connection,
+    edited_file: &str,
+    module: &str,
+    relative: bool,
+) -> Result<Vec<String>> {
+    let mut stems = Vec::new();
+    if relative {
+        let parent = Path::new(edited_file)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_path_buf();
+        let is_python = Path::new(edited_file)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            == Some("py");
+        let base = if is_python {
+            let leading_dots = module.bytes().take_while(|byte| *byte == b'.').count();
+            let remainder = &module[leading_dots..];
+            let mut base = parent;
+            for _ in 1..leading_dots {
+                base.pop();
+            }
+            if !remainder.is_empty() {
+                base.push(remainder.replace('.', "/"));
+            }
+            base
+        } else {
+            parent.join(module)
+        };
+        stems.push(normalize_repo_path(&base));
+    } else {
+        stems.push(module.replace('.', "/"));
+    }
+
+    let mut found = HashSet::new();
+    let mut stmt = conn.prepare_cached("SELECT file_path FROM files WHERE file_path = ?1")?;
+    for stem in stems {
+        let stem = stem.trim_start_matches("./").trim_end_matches('/');
+        for candidate in [
+            format!("{stem}.py"),
+            format!("{stem}/__init__.py"),
+            format!("{stem}.ts"),
+            format!("{stem}.tsx"),
+            format!("{stem}.js"),
+            format!("{stem}.jsx"),
+            format!("{stem}/index.ts"),
+            format!("{stem}/index.tsx"),
+            format!("{stem}/index.js"),
+            format!("{stem}/index.jsx"),
+            format!("{stem}.mjs"),
+            format!("{stem}.cjs"),
+        ] {
+            if let Some(file) = stmt
+                .query_row(params![candidate], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                found.insert(file);
+            }
+        }
+    }
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort();
+    Ok(found)
+}
+
+fn normalize_repo_path(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn deduplicate_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::new();
+    diagnostics.retain(|d| {
+        seen.insert((
+            d.kind.clone(),
+            d.file.clone(),
+            d.line,
+            d.symbol.clone(),
+            d.actual.clone(),
+        ))
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graphdb::rows::write_parsed_file;
+    use indexer::parse_file;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn removed_symbol_without_known_caller_fails_verification() {
-        assert!(!verification_passed(&[], &["module.old_fn".to_string()], &[], &[]));
+    fn signature_arity_accounts_for_defaults_variadics_and_nested_commas() {
+        assert_eq!(
+            signature_arity("def f(a, b=1, c=(1, 2)):"),
+            Some((1, Some(3)))
+        );
+        assert_eq!(
+            signature_arity("function f(a: Map<string, number>, ...rest: any[])"),
+            Some((1, None))
+        );
+    }
+
+    #[test]
+    fn call_argument_count_ignores_nested_commas_and_string_commas() {
+        assert_eq!(call_argument_count("f(a, pair(b, c), 'x,y')"), Some(3));
+        assert_eq!(call_argument_count("f()"), Some(0));
+    }
+
+    #[test]
+    fn renamed_signatures_match_only_after_declaration_name_changes() {
+        assert_eq!(
+            normalize_signature("def old_name(value):", "old_name"),
+            normalize_signature("def new_name(value):", "new_name")
+        );
+    }
+
+    #[test]
+    fn removed_callee_reports_the_indexed_dependent_call_site() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        fixture.edit("api.py", "def replacement():\n    return 0\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert_eq!(report.status, "fail");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == "removed_callee" && d.file == "caller.py" && d.line == 3 })
+        );
+    }
+
+    #[test]
+    fn renamed_export_reports_the_stale_import_and_call_site() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        fixture.edit("api.py", "def renamed(value):\n    return value\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert_eq!(report.status, "fail");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == "renamed_export" && d.file == "caller.py" && d.line == 3 })
+        );
+    }
+
+    #[test]
+    fn added_required_parameter_reports_incompatible_call_arity() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        fixture.edit(
+            "api.py",
+            "def target(value, required):\n    return value + required\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == "arity_mismatch" && d.file == "caller.py" && d.line == 3 })
+        );
+    }
+
+    #[test]
+    fn broken_local_import_symbol_is_reported_in_the_edited_file() {
+        let fixture = Fixture::new(
+            "def present():\n    return 1\n",
+            "from api import present\ndef run():\n    return present()\n",
+        );
+        fixture.edit(
+            "caller.py",
+            "from api import missing\ndef run():\n    return present()\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "caller.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == "broken_import" && d.file == "caller.py" && d.line == 1 })
+        );
+    }
+
+    #[test]
+    fn unchanged_file_passes_without_false_positives() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "caller.py").unwrap();
+        assert_eq!(report.status, "pass");
+        assert!(report.diagnostics.is_empty());
+    }
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        conn: Connection,
+    }
+
+    impl Fixture {
+        fn new(api: &str, caller: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "verigraph-verifier-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("api.py"), api).unwrap();
+            fs::write(root.join("caller.py"), caller).unwrap();
+
+            let conn = Connection::open_in_memory().unwrap();
+            graphdb::schema::init_db(&conn).unwrap();
+            let api_parsed = parse_file("api.py", api.as_bytes()).unwrap();
+            let caller_parsed = parse_file("caller.py", caller.as_bytes()).unwrap();
+            write_parsed_file(&conn, &api_parsed, "api-hash", 0).unwrap();
+            write_parsed_file(&conn, &caller_parsed, "caller-hash", 0).unwrap();
+
+            let target_id = api_parsed
+                .nodes()
+                .iter()
+                .find(|node| node.name == "target" || node.name == "present")
+                .unwrap()
+                .id
+                .clone();
+            let caller_id = caller_parsed
+                .nodes()
+                .iter()
+                .find(|node| node.name == "run")
+                .unwrap()
+                .id
+                .clone();
+            conn.execute(
+                "INSERT INTO edges (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
+                 VALUES (?1, ?2, 'calls', 3, 'target(1)', 1.0, 'test')",
+                params![caller_id, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO edge_call_sites (src_id, dst_id, kind, call_line, call_expr)
+                 VALUES (?1, ?2, 'calls', 3, 'target(1)')",
+                params![caller_id, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE imports SET resolved_node_id = ?1 WHERE file_path = 'caller.py'",
+                params![target_id],
+            )
+            .unwrap();
+
+            Self { root, conn }
+        }
+
+        fn edit(&self, file: &str, contents: &str) {
+            fs::write(self.root.join(file), contents).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }

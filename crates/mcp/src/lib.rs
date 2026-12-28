@@ -257,7 +257,7 @@ impl VerigraphServer {
     // Tool 2: verify file (existing)
     // -----------------------------------------------------------------------
     #[tool(
-        description = "Verify an edited Python file for syntax errors and broken callers against the indexed code graph."
+        description = "Verify an edited Python, JavaScript, or TypeScript file against the indexed graph. Returns structured diagnostics for removed or renamed symbols, incompatible call arity, syntax errors, and broken local imports without mutating the index."
     )]
     async fn verigraph_verify_file(
         &self,
@@ -267,7 +267,7 @@ impl VerigraphServer {
             .conn
             .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
-        let report = verifier::verify_python_file(&conn, &self.repo_root, &params.file_path)
+        let report = verifier::verify_file(&conn, &self.repo_root, &params.file_path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let json = serde_json::to_string_pretty(&report)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;

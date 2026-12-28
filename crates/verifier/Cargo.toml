@@ -6,7 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+graphdb = { path = "../graphdb" }
+indexer = { path = "../indexer" }
 rusqlite.workspace = true
 serde.workspace = true
 tree-sitter.workspace = true
+tree-sitter-javascript = "0.25.0"
 tree-sitter-python.workspace = true
+tree-sitter-typescript = "0.23.2"

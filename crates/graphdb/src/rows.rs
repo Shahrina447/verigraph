@@ -7,6 +7,7 @@ use crate::sql;
 use anyhow::Result;
 use lang::kinds;
 use rusqlite::{Connection, params};
+use std::collections::HashSet;
 
 pub struct ImportRow {
     pub module_path: String,
@@ -245,7 +246,7 @@ pub fn write_parsed_file(
 }
 
 /// Batch-optimised flush: drops FTS5 and secondary indexes before writing,
-/// clears all changed-file rows in one SQL statement, inserts all rows, then
+/// clears all changed-file rows in bounded SQL statements, inserts all rows, then
 /// rebuilds indexes and derives FTS in one pass. Called only from the parallel
 /// bulk path; the serial single-file path calls `write_parsed_file` directly.
 pub fn flush_batch(
@@ -262,33 +263,36 @@ pub fn flush_batch(
     // ── 1. Build the changed-file set once ───────────────────────────────
     let file_paths: Vec<&str> = parsed_files.iter().map(|f| f.file_path.as_str()).collect();
 
-    // ── 2. Clear all previous rows for changed files in bulk ─────────────
+    // ── 2. Clear all previous rows for changed files in bounded batches ──
     // Three separate passes to respect FK ordering:
     // edges first (they reference nodes), then fts (no FK), then files
     // (cascade clears nodes/imports/refs/assets).
-    let placeholders = file_paths
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("?{}", i + 1))
-        .collect::<Vec<_>>()
-        .join(", ");
+    const FILE_PATHS_PER_DELETE: usize = 1000;
+    for batch in file_paths.chunks(FILE_PATHS_PER_DELETE) {
+        let placeholders = batch
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
 
-    conn.prepare(&format!(
-        "DELETE FROM edges WHERE src_id IN (
-             SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
-    ))?
-    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+        conn.prepare(&format!(
+            "DELETE FROM edges WHERE src_id IN (
+                 SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
+        ))?
+        .execute(rusqlite::params_from_iter(batch.iter()))?;
 
-    conn.prepare(&format!(
-        "DELETE FROM kb_fts WHERE node_id IN (
-             SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
-    ))?
-    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+        conn.prepare(&format!(
+            "DELETE FROM kb_fts WHERE node_id IN (
+                 SELECT id FROM nodes WHERE file_path IN ({placeholders}))"
+        ))?
+        .execute(rusqlite::params_from_iter(batch.iter()))?;
 
-    conn.prepare(&format!(
-        "DELETE FROM files WHERE file_path IN ({placeholders})"
-    ))?
-    .execute(rusqlite::params_from_iter(file_paths.iter()))?;
+        conn.prepare(&format!(
+            "DELETE FROM files WHERE file_path IN ({placeholders})"
+        ))?
+        .execute(rusqlite::params_from_iter(batch.iter()))?;
+    }
 
     // ── 3. Insert all rows ───────────────────────────────────────────────
     if bulk_load {
@@ -305,11 +309,13 @@ pub fn flush_batch(
 
     for (parsed, &hash) in parsed_files.iter().zip(hashes.iter()) {
         let path = parsed.file_path.as_str();
+        let file_node_id = format!("file::{path}");
+        let local_node_ids: HashSet<&str> =
+            parsed.nodes().iter().map(|node| node.id.as_str()).collect();
 
         stmt_files.execute(params![path, hash, parsed.language, parsed.size_bytes, now])?;
 
         // File node
-        let file_node_id = format!("file::{path}");
         let file_name = path.rsplit('/').next().unwrap_or(path);
         stmt_nodes.execute(params![
             file_node_id,
@@ -339,13 +345,25 @@ pub fn flush_batch(
             ])?;
         }
         for reference in parsed.refs() {
+            let src_id = if local_node_ids.contains(reference.src_id.as_str()) {
+                reference.src_id.as_str()
+            } else {
+                // Rust impls for macro-generated or generic types may have
+                // call sites without a corresponding indexed type node.
+                file_node_id.as_str()
+            };
             stmt_refs.execute(params![
-                reference.src_id, reference.raw_symbol, reference.kind,
+                src_id, reference.raw_symbol, reference.kind,
                 path, reference.line, reference.enclosing_class,
             ])?;
         }
         for asset in parsed.assets() {
-            stmt_assets.execute(params![path, asset.ref_kind, asset.ref_key, asset.detail])?;
+            stmt_assets.execute(params![
+                path,
+                asset.ref_kind,
+                asset.ref_key,
+                asset.detail,
+            ])?;
         }
     }
 
@@ -503,5 +521,52 @@ mod tests {
             .unwrap();
         assert_eq!(graph_edges, 1);
         assert_eq!(call_sites, 2);
+    }
+
+    #[test]
+    fn flush_batch_handles_more_paths_than_sqlite_bind_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_db(&conn).unwrap();
+
+        let files: Vec<ParsedFile> = (0..32_767)
+            .map(|i| ParsedFile::new(&format!("src/{i}.c"), "c", b""))
+            .collect();
+        let parsed_files: Vec<&ParsedFile> = files.iter().collect();
+        let hashes = vec!["hash"; files.len()];
+
+        flush_batch(&conn, &parsed_files, &hashes, 0, true).unwrap();
+
+        let file_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(file_count, 32_767);
+    }
+
+    #[test]
+    fn flush_batch_anchors_refs_from_unindexed_scopes_to_the_file_node() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_db(&conn).unwrap();
+
+        let mut parsed = ParsedFile::new("rust/syn/expr.rs", "rust", b"");
+        parsed.push_ref(RefRow {
+            src_id: "rust/syn/expr.rs::Expr".to_string(),
+            raw_symbol: "Expr::Path".to_string(),
+            kind: kinds::REF_CALLS,
+            line: 738,
+            enclosing_class: None,
+        });
+
+        flush_batch(&conn, &[&parsed], &["hash"], 0, true).unwrap();
+
+        let ref_src: String = conn
+            .query_row("SELECT src_id FROM unresolved_refs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ref_src, "file::rust/syn/expr.rs");
+        let violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
     }
 }

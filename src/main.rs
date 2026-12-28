@@ -521,7 +521,7 @@ fn main() -> Result<()> {
             let db = resolve_db_path(&repo, db)?;
             create_db_parent(&db)?;
             let conn = Connection::open(&db)?;
-            let report = verifier::verify_python_file(&conn, &repo, &file)?;
+            let report = verifier::verify_file(&conn, &repo, &file)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Slice {
