@@ -648,10 +648,7 @@ mod mcp_config_tests {
 
     #[test]
     fn default_database_path_is_stable_and_outside_the_repository() {
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let first = super::default_db_path(&repo).unwrap();
         let second = super::default_db_path(&repo).unwrap();
         assert_eq!(first, second);
