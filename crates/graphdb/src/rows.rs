@@ -136,10 +136,8 @@ pub fn write_skipped_file(
 /// Mark a file as having had parse errors (tree-sitter ERROR nodes).
 /// Does not block indexing — partial results are still written.
 pub fn mark_parse_error(conn: &Connection, file_path: &str) -> Result<()> {
-    conn.prepare_cached(
-        "UPDATE files SET has_parse_error = 1 WHERE file_path = ?1",
-    )?
-    .execute(params![file_path])?;
+    conn.prepare_cached("UPDATE files SET has_parse_error = 1 WHERE file_path = ?1")?
+        .execute(params![file_path])?;
     Ok(())
 }
 
@@ -166,26 +164,30 @@ pub fn write_parsed_file(
     conn.prepare_cached(sql::DELETE_FILE_ROW)?
         .execute(params![path])?;
 
-    conn.prepare_cached(sql::FILES_UPSERT)?
-        .execute(params![path, content_hash, parsed.language, parsed.size_bytes, now])?;
+    conn.prepare_cached(sql::FILES_UPSERT)?.execute(params![
+        path,
+        content_hash,
+        parsed.language,
+        parsed.size_bytes,
+        now
+    ])?;
 
     // File node: id "file::<path>", spans the whole file.
     let file_node_id = format!("file::{path}");
     let file_name = path.rsplit('/').next().unwrap_or(path);
-    conn.prepare_cached(sql::NODES_UPSERT)?
-        .execute(params![
-            file_node_id,
-            kinds::NODE_FILE,
-            file_name,
-            path,
-            path,
-            1,
-            parsed.total_lines,
-            0,
-            parsed.size_bytes,
-            format!("module {path}"),
-            "",
-        ])?;
+    conn.prepare_cached(sql::NODES_UPSERT)?.execute(params![
+        file_node_id,
+        kinds::NODE_FILE,
+        file_name,
+        path,
+        path,
+        1,
+        parsed.total_lines,
+        0,
+        parsed.size_bytes,
+        format!("module {path}"),
+        "",
+    ])?;
 
     let mut stmt_nodes = conn.prepare_cached(sql::NODES_UPSERT)?;
     for node in parsed.nodes() {
@@ -231,12 +233,7 @@ pub fn write_parsed_file(
 
     let mut stmt_assets = conn.prepare_cached(sql::ASSET_INSERT)?;
     for asset in parsed.assets() {
-        stmt_assets.execute(params![
-            path,
-            asset.ref_kind,
-            asset.ref_key,
-            asset.detail,
-        ])?;
+        stmt_assets.execute(params![path, asset.ref_kind, asset.ref_key, asset.detail,])?;
     }
 
     conn.prepare_cached(sql::FTS_DERIVE_BY_FILE)?
@@ -301,10 +298,10 @@ pub fn flush_batch(
         conn.execute_batch("DROP TABLE IF EXISTS kb_fts;")?;
     }
 
-    let mut stmt_files  = conn.prepare_cached(sql::FILES_UPSERT)?;
-    let mut stmt_nodes  = conn.prepare_cached(sql::NODES_UPSERT)?;
-    let mut stmt_imp    = conn.prepare_cached(sql::IMPORTS_INSERT)?;
-    let mut stmt_refs   = conn.prepare_cached(sql::REFS_INSERT)?;
+    let mut stmt_files = conn.prepare_cached(sql::FILES_UPSERT)?;
+    let mut stmt_nodes = conn.prepare_cached(sql::NODES_UPSERT)?;
+    let mut stmt_imp = conn.prepare_cached(sql::IMPORTS_INSERT)?;
+    let mut stmt_refs = conn.prepare_cached(sql::REFS_INSERT)?;
     let mut stmt_assets = conn.prepare_cached(sql::ASSET_INSERT)?;
 
     for (parsed, &hash) in parsed_files.iter().zip(hashes.iter()) {
@@ -333,15 +330,28 @@ pub fn flush_batch(
 
         for node in parsed.nodes() {
             stmt_nodes.execute(params![
-                node.id, node.kind, node.name, node.qualified_name, path,
-                node.start_line, node.end_line, node.start_byte, node.end_byte,
-                node.kb_l0_sig, node.kb_l1_contract,
+                node.id,
+                node.kind,
+                node.name,
+                node.qualified_name,
+                path,
+                node.start_line,
+                node.end_line,
+                node.start_byte,
+                node.end_byte,
+                node.kb_l0_sig,
+                node.kb_l1_contract,
             ])?;
         }
         for import in parsed.imports() {
             stmt_imp.execute(params![
-                path, import.module_path, import.symbol_name, import.alias,
-                import.is_wildcard as i64, import.is_reexport as i64, import.line,
+                path,
+                import.module_path,
+                import.symbol_name,
+                import.alias,
+                import.is_wildcard as i64,
+                import.is_reexport as i64,
+                import.line,
             ])?;
         }
         for reference in parsed.refs() {
@@ -353,17 +363,16 @@ pub fn flush_batch(
                 file_node_id.as_str()
             };
             stmt_refs.execute(params![
-                src_id, reference.raw_symbol, reference.kind,
-                path, reference.line, reference.enclosing_class,
+                src_id,
+                reference.raw_symbol,
+                reference.kind,
+                path,
+                reference.line,
+                reference.enclosing_class,
             ])?;
         }
         for asset in parsed.assets() {
-            stmt_assets.execute(params![
-                path,
-                asset.ref_kind,
-                asset.ref_key,
-                asset.detail,
-            ])?;
+            stmt_assets.execute(params![path, asset.ref_kind, asset.ref_key, asset.detail,])?;
         }
     }
 
@@ -411,27 +420,22 @@ pub fn insert_edge(conn: &Connection, edge: EdgeInput<'_>) -> Result<()> {
     if src_id == dst_id {
         return Ok(());
     }
-    conn.prepare_cached(sql::EDGE_INSERT)?
-        .execute(params![
-            src_id,
-            dst_id,
-            kind,
-            call_line,
-            call_expr,
-            confidence,
-            source_tier,
-            kinds::is_semantic(kind) as i64,
-        ])?;
+    conn.prepare_cached(sql::EDGE_INSERT)?.execute(params![
+        src_id,
+        dst_id,
+        kind,
+        call_line,
+        call_expr,
+        confidence,
+        source_tier,
+        kinds::is_semantic(kind) as i64,
+    ])?;
     if kind == kinds::EDGE_CALLS
-        && let Some(line) = call_line {
-            conn.prepare_cached(sql::CALL_SITE_INSERT)?.execute(params![
-                src_id,
-                dst_id,
-                kind,
-                line,
-                call_expr,
-            ])?;
-        }
+        && let Some(line) = call_line
+    {
+        conn.prepare_cached(sql::CALL_SITE_INSERT)?
+            .execute(params![src_id, dst_id, kind, line, call_expr,])?;
+    }
     Ok(())
 }
 

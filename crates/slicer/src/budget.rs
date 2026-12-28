@@ -1,5 +1,5 @@
-use serde::Serialize;
 use lang::fence_for_path;
+use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ZoomLevel {

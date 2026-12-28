@@ -14,7 +14,7 @@ pub mod typescript;
 
 pub use graphdb::schema::{init_db as init_schema, migrate_db};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use graphdb::rows::ParsedFile;
 use ignore::WalkBuilder;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -45,7 +45,9 @@ pub trait LanguageParser: Send + Sync {
 
 pub struct PythonParser;
 impl LanguageParser for PythonParser {
-    fn extension(&self) -> &'static str { "py" }
+    fn extension(&self) -> &'static str {
+        "py"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         python::parse_python_file(rel_path, source)
     }
@@ -53,7 +55,9 @@ impl LanguageParser for PythonParser {
 
 pub struct TypeScriptParser;
 impl LanguageParser for TypeScriptParser {
-    fn extension(&self) -> &'static str { "ts" }
+    fn extension(&self) -> &'static str {
+        "ts"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         typescript::parse_module_file(rel_path, source, "ts")
     }
@@ -61,7 +65,9 @@ impl LanguageParser for TypeScriptParser {
 
 pub struct TsxParser;
 impl LanguageParser for TsxParser {
-    fn extension(&self) -> &'static str { "tsx" }
+    fn extension(&self) -> &'static str {
+        "tsx"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         typescript::parse_module_file(rel_path, source, "tsx")
     }
@@ -69,7 +75,9 @@ impl LanguageParser for TsxParser {
 
 pub struct JavaScriptParser;
 impl LanguageParser for JavaScriptParser {
-    fn extension(&self) -> &'static str { "js" }
+    fn extension(&self) -> &'static str {
+        "js"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         typescript::parse_module_file(rel_path, source, "js")
     }
@@ -77,7 +85,9 @@ impl LanguageParser for JavaScriptParser {
 
 pub struct JsxParser;
 impl LanguageParser for JsxParser {
-    fn extension(&self) -> &'static str { "jsx" }
+    fn extension(&self) -> &'static str {
+        "jsx"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         typescript::parse_module_file(rel_path, source, "jsx")
     }
@@ -85,7 +95,9 @@ impl LanguageParser for JsxParser {
 
 pub struct CParser;
 impl LanguageParser for CParser {
-    fn extension(&self) -> &'static str { "c" }
+    fn extension(&self) -> &'static str {
+        "c"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         c_lang::parse_c_file(rel_path, source)
     }
@@ -93,7 +105,9 @@ impl LanguageParser for CParser {
 
 pub struct HeaderParser;
 impl LanguageParser for HeaderParser {
-    fn extension(&self) -> &'static str { "h" }
+    fn extension(&self) -> &'static str {
+        "h"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         c_lang::parse_c_file(rel_path, source)
     }
@@ -101,7 +115,9 @@ impl LanguageParser for HeaderParser {
 
 pub struct RustParser;
 impl LanguageParser for RustParser {
-    fn extension(&self) -> &'static str { "rs" }
+    fn extension(&self) -> &'static str {
+        "rs"
+    }
     fn parse_file(&self, rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         rust_lang::parse_rust_file(rel_path, source)
     }
@@ -112,14 +128,14 @@ impl LanguageParser for RustParser {
 /// routed extension to the parser implementation.
 pub fn parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
     match ext {
-        "py"  => Some(Box::new(PythonParser)),
-        "ts"  => Some(Box::new(TypeScriptParser)),
+        "py" => Some(Box::new(PythonParser)),
+        "ts" => Some(Box::new(TypeScriptParser)),
         "tsx" => Some(Box::new(TsxParser)),
         "js" | "mjs" | "cjs" => Some(Box::new(JavaScriptParser)),
         "jsx" => Some(Box::new(JsxParser)),
-        "rs"  => Some(Box::new(RustParser)),
-        "c"   => Some(Box::new(CParser)),
-        "h"   => Some(Box::new(HeaderParser)),
+        "rs" => Some(Box::new(RustParser)),
+        "c" => Some(Box::new(CParser)),
+        "h" => Some(Box::new(HeaderParser)),
         _ => None,
     }
 }
@@ -134,15 +150,12 @@ pub fn parse_file(rel_path: &str, source: &[u8]) -> Result<ParsedFile> {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let parser = parser_for_extension(ext)
-        .ok_or_else(|| anyhow!("no parser registered for {rel_path}"))?;
+    let parser =
+        parser_for_extension(ext).ok_or_else(|| anyhow!("no parser registered for {rel_path}"))?;
     parser.parse_file(rel_path, source)
 }
 
-pub(crate) fn parse_candidate_file(
-    rel_path: &str,
-    bytes: &[u8],
-) -> Result<Option<ParsedFile>> {
+pub(crate) fn parse_candidate_file(rel_path: &str, bytes: &[u8]) -> Result<Option<ParsedFile>> {
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -159,7 +172,13 @@ pub(crate) fn parse_candidate_file(
     }
 
     let shebang_lang = lang::shebang_language(bytes);
-    if ext.is_empty() || rel_path.rsplit('/').next().map(|n| !n.contains('.')).unwrap_or(false) {
+    if ext.is_empty()
+        || rel_path
+            .rsplit('/')
+            .next()
+            .map(|n| !n.contains('.'))
+            .unwrap_or(false)
+    {
         let routed_ext = match shebang_lang {
             Some("python") => Some("py"),
             Some("javascript") => Some("js"),
@@ -217,24 +236,14 @@ pub(crate) fn remove_stale_files(conn: &Connection, candidates: &[String]) -> Re
 
 /// Index or re-index a single file. Returns true when the file was (re-)
 /// indexed, false when the content hash matched and it was skipped.
-pub fn index_file(
-    conn: &Connection,
-    repo_root: &Path,
-    rel_path: &str,
-    now: i64,
-) -> Result<bool> {
+pub fn index_file(conn: &Connection, repo_root: &Path, rel_path: &str, now: i64) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let indexed = index_file_inner(&tx, repo_root, rel_path, now)?;
     tx.commit()?;
     Ok(indexed)
 }
 
-fn index_file_inner(
-    conn: &Connection,
-    repo_root: &Path,
-    rel_path: &str,
-    now: i64,
-) -> Result<bool> {
+fn index_file_inner(conn: &Connection, repo_root: &Path, rel_path: &str, now: i64) -> Result<bool> {
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path)?;
     let size = bytes.len();
@@ -243,7 +252,11 @@ fn index_file_inner(
     if size > lang::MAX_FILE_BYTES {
         remove_indexed_file_rows(conn, rel_path)?;
         graphdb::rows::write_skipped_file(
-            conn, rel_path, lang::SkipReason::TooLarge, Some(size as i64), now,
+            conn,
+            rel_path,
+            lang::SkipReason::TooLarge,
+            Some(size as i64),
+            now,
         )?;
         return Ok(false);
     }
@@ -252,7 +265,11 @@ fn index_file_inner(
     if lang::is_binary(&bytes) {
         remove_indexed_file_rows(conn, rel_path)?;
         graphdb::rows::write_skipped_file(
-            conn, rel_path, lang::SkipReason::Binary, Some(size as i64), now,
+            conn,
+            rel_path,
+            lang::SkipReason::Binary,
+            Some(size as i64),
+            now,
         )?;
         return Ok(false);
     }
@@ -306,7 +323,11 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // Skip build artifacts and C/C++ build directories that gitignore may
@@ -340,7 +361,11 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
 /// Build a minimal ParsedFile for Tier 2/3 files: just a file node so the
 /// file is discoverable via search and slice, with the raw content in
 /// kb_l1_contract (truncated) for FTS.
-fn build_text_file_node(rel_path: &str, language: &'static str, bytes: &[u8]) -> graphdb::rows::ParsedFile {
+fn build_text_file_node(
+    rel_path: &str,
+    language: &'static str,
+    bytes: &[u8],
+) -> graphdb::rows::ParsedFile {
     use graphdb::rows::ParsedFile;
     // Use lossy UTF-8 — these files may have legacy encodings
     let content = String::from_utf8_lossy(bytes);
@@ -503,7 +528,8 @@ def run():
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
 
-        let src = b"async def fetch_all():\n    await helper()\n\nasync def helper():\n    return 1\n";
+        let src =
+            b"async def fetch_all():\n    await helper()\n\nasync def helper():\n    return 1\n";
         write_fixture(&conn, "a.py", src);
 
         let async_nodes: i64 = conn
@@ -738,11 +764,31 @@ render(<Card title=\"x\" />);
                 .as_nanos()
         ));
         fs::create_dir_all(root.join("pkg/sub")).unwrap();
-        fs::write(root.join("pkg/a.py"), b"def alpha():\n    return beta()\ndef beta():\n    return 1\n").unwrap();
-        fs::write(root.join("pkg/sub/b.py"), b"from ..a import beta\n\ndef gamma():\n    return beta()\n").unwrap();
-        fs::write(root.join("pkg/c.ts"), b"class Svc { run() { return 1; } }\n").unwrap();
-        fs::write(root.join("pkg/d.tsx"), b"export const handler = () => { return 2; };\n").unwrap();
-        fs::write(root.join("pkg/e.js"), b"import { h } from './d.tsx';\nexport function go() { return h(); }\n").unwrap();
+        fs::write(
+            root.join("pkg/a.py"),
+            b"def alpha():\n    return beta()\ndef beta():\n    return 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/sub/b.py"),
+            b"from ..a import beta\n\ndef gamma():\n    return beta()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/c.ts"),
+            b"class Svc { run() { return 1; } }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/d.tsx"),
+            b"export const handler = () => { return 2; };\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/e.js"),
+            b"import { h } from './d.tsx';\nexport function go() { return h(); }\n",
+        )
+        .unwrap();
 
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
@@ -772,10 +818,16 @@ render(<Card title=\"x\" />);
             .unwrap();
 
         assert_eq!(files, 5);
-        assert!(symbol_nodes >= 5, "expected symbol nodes, got {symbol_nodes}");
+        assert!(
+            symbol_nodes >= 5,
+            "expected symbol nodes, got {symbol_nodes}"
+        );
         assert!(refs >= 2, "expected unresolved refs, got {refs}");
         assert!(imports >= 1, "expected import rows, got {imports}");
-        assert_eq!(fts_rows, symbol_nodes, "kb_fts must hold exactly one row per non-file node");
+        assert_eq!(
+            fts_rows, symbol_nodes,
+            "kb_fts must hold exactly one row per non-file node"
+        );
 
         let foreign_keys: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
@@ -788,11 +840,9 @@ render(<Card title=\"x\" />);
             )
             .unwrap();
         let violations: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_foreign_key_check",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(foreign_keys, 1);
         assert_eq!(index_count as usize, graphdb::SECONDARY_INDEX_COUNT);
@@ -912,7 +962,10 @@ render(<Card title=\"x\" />);
 
         fs::write(root.join("change.py"), b"\0binary").unwrap();
         let changed = index_repository(&conn, &root).unwrap();
-        assert_eq!((changed.indexed, changed.skipped, changed.removed), (0, 1, 0));
+        assert_eq!(
+            (changed.indexed, changed.skipped, changed.removed),
+            (0, 1, 0)
+        );
         assert!(changed.needs_resolution);
 
         let unchanged = index_repository(&conn, &root).unwrap();
@@ -953,11 +1006,7 @@ render(<Card title=\"x\" />);
 
         fs::write(root.join("change.py"), b"def new_symbol():\n    return 2\n").unwrap();
         assert!(index_file(&conn, &root, "change.py", 3).unwrap());
-        fs::write(
-            root.join("change.py"),
-            vec![b'x'; lang::MAX_FILE_BYTES + 1],
-        )
-        .unwrap();
+        fs::write(root.join("change.py"), vec![b'x'; lang::MAX_FILE_BYTES + 1]).unwrap();
         assert!(!index_file(&conn, &root, "change.py", 4).unwrap());
         let file_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
@@ -994,7 +1043,11 @@ render(<Card title=\"x\" />);
         let stats = index_repository(&conn, &root).unwrap();
         assert_eq!(stats.has_parse_errors, 4);
         let errors: i64 = conn
-            .query_row("SELECT COUNT(*) FROM files WHERE has_parse_error = 1", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE has_parse_error = 1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(errors, 4);
 
@@ -1069,7 +1122,10 @@ render(<Card title=\"x\" />);
         assert_eq!(funcs, 2);
         assert_eq!(classes, 1);
         // System header excluded; both local includes kept extension-ful.
-        assert_eq!(includes, vec!["../lib/extra.h".to_string(), "util.h".to_string()]);
+        assert_eq!(
+            includes,
+            vec!["../lib/extra.h".to_string(), "util.h".to_string()]
+        );
         assert!(call_refs >= 1, "expected call ref from helper()");
     }
 
@@ -1086,8 +1142,14 @@ render(<Card title=\"x\" />);
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        assert!(refs.iter().any(|r| r.contains("dataclasses.dataclass")), "expected @dataclasses.dataclass ref, got {refs:?}");
-        assert!(refs.iter().any(|r| r.contains("app.route")), "expected @app.route ref, got {refs:?}");
+        assert!(
+            refs.iter().any(|r| r.contains("dataclasses.dataclass")),
+            "expected @dataclasses.dataclass ref, got {refs:?}"
+        );
+        assert!(
+            refs.iter().any(|r| r.contains("app.route")),
+            "expected @app.route ref, got {refs:?}"
+        );
     }
 
     #[test]
@@ -1105,9 +1167,7 @@ render(<Card title=\"x\" />);
             .collect();
         assert!(
             refs.iter()
-                .any(|r| {
-                    r.strip_prefix(lang::JSX_COMPONENT_REF_PREFIX) == Some("Button")
-                }),
+                .any(|r| { r.strip_prefix(lang::JSX_COMPONENT_REF_PREFIX) == Some("Button") }),
             "expected JSX Button ref, got {refs:?}"
         );
     }
@@ -1119,13 +1179,18 @@ render(<Card title=\"x\" />);
         let src = b"typedef void (*cb_t)(void);\nstruct Ops { cb_t on_data; };\nvoid handle_data(void) {}\nvoid setup(void) {\n    struct Ops o = { .on_data = handle_data };\n}\n";
         write_fixture(&conn, "a.c", src);
         let refs: Vec<String> = conn
-            .prepare("SELECT raw_symbol FROM unresolved_refs WHERE kind = 'calls' AND file_path = 'a.c'")
+            .prepare(
+                "SELECT raw_symbol FROM unresolved_refs WHERE kind = 'calls' AND file_path = 'a.c'",
+            )
             .unwrap()
             .query_map([], |r| r.get::<_, String>(0))
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        assert!(refs.iter().any(|r| r == "handle_data"), "expected struct-field callback ref to handle_data, got {refs:?}");
+        assert!(
+            refs.iter().any(|r| r == "handle_data"),
+            "expected struct-field callback ref to handle_data, got {refs:?}"
+        );
     }
 
     #[test]

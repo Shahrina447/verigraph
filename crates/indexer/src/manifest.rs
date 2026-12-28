@@ -25,8 +25,10 @@ pub fn parse_manifest(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
 /// Returns true if `file_path` is a manifest we handle.
 pub fn is_manifest(file_path: &str) -> bool {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
-    matches!(name, "Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile")
-        || is_requirements_file(name)
+    matches!(
+        name,
+        "Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile"
+    ) || is_requirements_file(name)
 }
 
 /// requirements.txt, requirements-dev.txt, requirements/*.txt, …
@@ -188,9 +190,10 @@ fn split_requirement(spec: &str) -> (String, Option<String>) {
     }
     let mut rest = spec[name_end..].trim();
     if rest.starts_with('[')
-        && let Some(end) = rest.find(']') {
-            rest = rest[end + 1..].trim();
-        }
+        && let Some(end) = rest.find(']')
+    {
+        rest = rest[end + 1..].trim();
+    }
     let rest = rest.trim_matches(',');
     let constraint = (!rest.is_empty()).then(|| rest.to_string());
     (name, constraint)
@@ -204,11 +207,7 @@ fn extract_egg_name(spec: &str) -> Option<String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,11 +244,7 @@ fn parse_dockerfile(parsed: &mut ParsedFile, source: &[u8]) -> Result<()> {
         }
         let upper = trimmed.to_uppercase();
         if let Some(_rest) = upper.strip_prefix("FROM ") {
-            let image = trimmed[5..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim();
+            let image = trimmed[5..].split_whitespace().next().unwrap_or("").trim();
             // Strip alias: FROM ubuntu:22.04 AS base → ubuntu:22.04
             let image = image.split_whitespace().next().unwrap_or(image);
             if !image.is_empty() {
@@ -325,9 +320,11 @@ mod tests {
         let rows = assets_of(src, "package.json");
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().any(|(kind, key, detail)| kind == "depends_on"
-            && key == "express" && detail.as_deref() == Some("^4.18.2")));
+            && key == "express"
+            && detail.as_deref() == Some("^4.18.2")));
         assert!(rows.iter().any(|(kind, key, detail)| kind == "entrypoint"
-            && key == "start" && detail.as_deref() == Some("node dist/index.js")));
+            && key == "start"
+            && detail.as_deref() == Some("node dist/index.js")));
     }
 
     #[test]

@@ -4,6 +4,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
+#[test]
+fn incremental_reindex_preserves_dependents() {
+    let repo = temp_repo("incremental");
+    let db_path = repo.join("test.db");
+    fs::write(repo.join("a.py"), "def helper():\n    return 1\n").unwrap();
+    fs::write(
+        repo.join("b.py"),
+        "from a import helper\n\ndef main():\n    return helper()\n",
+    )
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    slicer::schema::init_db(&conn).unwrap();
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+
+    fs::write(
+        repo.join("a.py"),
+        "# comment only\ndef helper():\n    return 1\n",
+    )
+    .unwrap();
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+
+    let edge_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM edges e
+             JOIN nodes s ON s.id=e.src_id
+             JOIN nodes d ON d.id=e.dst_id
+             WHERE s.file_path='b.py' AND d.file_path='a.py' AND e.kind='calls'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(edge_count > 0, "incremental reindex lost the caller edge");
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
 fn temp_repo(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -54,7 +93,9 @@ fn e2e_index_resolve_fts_and_verify() {
         .unwrap();
 
     assert!(
-        calls.iter().any(|(s, d)| s.contains("caller.py::run") && d.contains("shared.py::helper")),
+        calls
+            .iter()
+            .any(|(s, d)| s.contains("caller.py::run") && d.contains("shared.py::helper")),
         "expected relative-import call edge run -> helper, got: {calls:?}"
     );
     assert!(
@@ -94,7 +135,10 @@ fn e2e_index_resolve_fts_and_verify() {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    assert_eq!(stale_fts, 0, "expected 0 stale kb_fts rows for deleted 'helper'");
+    assert_eq!(
+        stale_fts, 0,
+        "expected 0 stale kb_fts rows for deleted 'helper'"
+    );
 
     // Stronger invariant: exactly one kb_fts row per indexed non-file node,
     // i.e. re-indexing leaves no duplicates and no orphans.

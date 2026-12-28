@@ -192,6 +192,9 @@ impl VerigraphServer {
         if let Err(error) = graphdb::tune_read_connection(&conn) {
             eprintln!("[verigraph] read-path tuning failed: {error}");
         }
+        if let Err(error) = graphdb::snapshot_verification_baseline(&conn) {
+            eprintln!("[verigraph] verification baseline snapshot failed: {error}");
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             repo_root,
@@ -207,8 +210,8 @@ impl VerigraphServer {
             .conn
             .lock()
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
-        let stats = graph_stats(&conn)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let stats =
+            graph_stats(&conn).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let json = serde_json::to_string_pretty(&stats)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
@@ -230,9 +233,10 @@ impl VerigraphServer {
             .map_err(|_| McpError::internal_error("lock poisoned", None))?;
         let mut targets = params.node_ids.unwrap_or_default();
         if let Some(single) = params.node_id
-            && !targets.contains(&single) {
-                targets.insert(0, single);
-            }
+            && !targets.contains(&single)
+        {
+            targets.insert(0, single);
+        }
         if targets.is_empty() {
             return Err(McpError::invalid_params(
                 "provide node_id or node_ids",
@@ -645,7 +649,11 @@ fn graph_stats(conn: &Connection) -> rusqlite::Result<GraphStats> {
     let files = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
     let nodes = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
     let edges = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
-    let unresolved = conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
+    let unresolved = conn.query_row(
+        "SELECT COUNT(*) FROM unresolved_refs WHERE resolved_node_id IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
     let resolved_refs = conn.query_row(
         "SELECT
              (SELECT COUNT(*) FROM edge_call_sites WHERE kind = ?1)
@@ -654,7 +662,8 @@ fn graph_stats(conn: &Connection) -> rusqlite::Result<GraphStats> {
         |r| r.get::<_, i64>(0),
     )?;
     let unresolved_refs = conn.query_row(
-        "SELECT COUNT(*) FROM unresolved_refs WHERE kind IN (?1, ?2)",
+        "SELECT COUNT(*) FROM unresolved_refs
+         WHERE resolved_node_id IS NULL AND kind IN (?1, ?2)",
         params![lang::kinds::REF_CALLS, lang::kinds::REF_INHERITS],
         |r| r.get::<_, i64>(0),
     )?;
@@ -676,11 +685,7 @@ fn graph_stats(conn: &Connection) -> rusqlite::Result<GraphStats> {
 // BFS helper for caller/callee tracing
 // ---------------------------------------------------------------------------
 #[cfg(feature = "embeddings")]
-fn ollama_query_vector(
-    endpoint: Option<&str>,
-    model: &str,
-    query: &str,
-) -> Option<Vec<f32>> {
+fn ollama_query_vector(endpoint: Option<&str>, model: &str, query: &str) -> Option<Vec<f32>> {
     match hybrid::fetch_embeddings(endpoint, model, &[query]) {
         Ok(mut vectors) => vectors.pop(),
         Err(error) => {
@@ -712,15 +717,19 @@ fn trace_direction(
 
         let calls_kind = lang::kinds::EDGE_CALLS;
         let sql = if direction == "inbound" {
-            format!("SELECT n.id, n.qualified_name, n.file_path
+            format!(
+                "SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.src_id
              WHERE e.dst_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1
-               AND e.confidence >= 0.80")
+               AND e.confidence >= 0.80"
+            )
         } else {
-            format!("SELECT n.id, n.qualified_name, n.file_path
+            format!(
+                "SELECT n.id, n.qualified_name, n.file_path
              FROM edges e JOIN nodes n ON n.id = e.dst_id
              WHERE e.src_id = ?1 AND e.kind = '{calls_kind}' AND e.is_semantic = 1
-               AND e.confidence >= 0.80")
+               AND e.confidence >= 0.80"
+            )
         };
 
         let mut stmt = conn.prepare(&sql)?;
@@ -829,19 +838,43 @@ impl ServerHandler for VerigraphServer {
     }
 }
 
-/// Check XXH3 hash and re-index/re-resolve a single Python file if changed.
+fn validate_repo_relative_path(repo_root: &Path, rel_path: &str) -> Result<String> {
+    use std::path::Component;
+
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        anyhow::bail!("file_path must be relative to the repository");
+    }
+
+    let canonical_root = std::fs::canonicalize(repo_root)
+        .map_err(|error| anyhow::anyhow!("canonicalizing repository: {error}"))?;
+    let candidate = canonical_root.join(rel);
+    let canonical_candidate = std::fs::canonicalize(&candidate)
+        .map_err(|error| anyhow::anyhow!("canonicalizing file: {error}"))?;
+    let relative = canonical_candidate
+        .strip_prefix(&canonical_root)
+        .map_err(|_| anyhow::anyhow!("file_path escapes the repository"))?;
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Check XXH3 hash and re-index/re-resolve a single source or manifest file if changed.
 /// Returns `Ok(true)` if re-indexed, `Ok(false)` if unchanged.
 pub(crate) fn reindex_single_file(
     conn: &Connection,
     repo_root: &Path,
     rel_path: &str,
 ) -> Result<bool> {
+    let rel_path = validate_repo_relative_path(repo_root, rel_path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let changed = indexer::index_file(conn, repo_root, rel_path, now)?;
+    let changed = indexer::index_file(conn, repo_root, &rel_path, now)?;
     if changed {
         resolver::resolve_edges_with_repo(conn, Some(repo_root))?;
     }
@@ -849,7 +882,7 @@ pub(crate) fn reindex_single_file(
     Ok(changed)
 }
 
-/// Remove all indexed graph/FTS records for a deleted Python file.
+/// Remove all indexed graph/FTS records for a deleted source or manifest file.
 pub(crate) fn remove_deleted_file(conn: &Connection, rel_path: &str) -> Result<()> {
     clear_file_records(conn, rel_path)?;
     resolver::resolve_edges(conn)?;
@@ -873,10 +906,7 @@ fn clear_file_records(conn: &Connection, rel_path: &str) -> Result<()> {
 pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf, watch: bool) -> Result<()> {
     let server = VerigraphServer::new(db_path, repo_root.clone())?;
     let _watcher = if watch {
-        Some(watcher::spawn_watcher(
-            repo_root,
-            Arc::clone(&server.conn),
-        )?)
+        Some(watcher::spawn_watcher(repo_root, Arc::clone(&server.conn))?)
     } else {
         None
     };
@@ -888,6 +918,22 @@ pub async fn run_stdio(db_path: PathBuf, repo_root: PathBuf, watch: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reindex_rejects_paths_outside_repository() {
+        let root = std::env::temp_dir().join(format!("verigraph-path-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("inside.py"), "def inside():\n    pass\n").unwrap();
+
+        assert!(validate_repo_relative_path(&root, "../outside.py").is_err());
+        assert!(validate_repo_relative_path(&root, "/tmp/outside.py").is_err());
+        assert_eq!(
+            validate_repo_relative_path(&root, "./inside.py").unwrap(),
+            "inside.py"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn add_file(conn: &Connection, path: &str) {
         conn.execute(
@@ -936,7 +982,10 @@ mod tests {
         .unwrap();
 
         let stats = graph_stats(&conn).unwrap();
-        assert_eq!((stats.files, stats.nodes, stats.edges, stats.unresolved), (1, 2, 1, 1));
+        assert_eq!(
+            (stats.files, stats.nodes, stats.edges, stats.unresolved),
+            (1, 2, 1, 1)
+        );
         assert_eq!(stats.resolution_rate, 0.5);
     }
 

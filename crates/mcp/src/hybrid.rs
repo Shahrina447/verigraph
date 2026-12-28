@@ -34,10 +34,7 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare("PRAGMA table_info(node_embeddings)")?;
         let info = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(5)?,
-                ))
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         (
@@ -108,11 +105,12 @@ fn create_embedding_table(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-
 /// Single node-text builder shared by the Ollama and fastembed backends so
 /// their embedding inputs can never drift apart.
 fn embed_node_text(kind: &str, qname: &str, sig: &str, contract: &str) -> String {
-    format!("{kind} {qname}\n{sig}\n{contract}").trim().to_string()
+    format!("{kind} {qname}\n{sig}\n{contract}")
+        .trim()
+        .to_string()
 }
 
 #[cfg(feature = "embeddings")]
@@ -347,10 +345,9 @@ fn fastembed_model() -> Result<&'static std::sync::Mutex<fastembed::TextEmbeddin
     static MODEL: OnceLock<Result<Mutex<fastembed::TextEmbedding>, String>> = OnceLock::new();
     MODEL
         .get_or_init(|| {
-            let options = fastembed::TextInitOptions::new(
-                fastembed::EmbeddingModel::BGESmallENV15Q,
-            )
-            .with_show_download_progress(true);
+            let options =
+                fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15Q)
+                    .with_show_download_progress(true);
             fastembed::TextEmbedding::try_new(options)
                 .map(Mutex::new)
                 .map_err(|e| format!("fastembed init failed: {e}"))

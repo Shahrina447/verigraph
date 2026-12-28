@@ -9,8 +9,15 @@ use rusqlite::{Connection, Result};
 /// Core graph tables in dependency-safe order. Anything that must enumerate
 /// "all tables" (clean-database detection, migrations) iterates this list.
 pub const TABLES: &[&str] = &[
-    "files", "nodes", "imports", "edges", "edge_call_sites", "unresolved_refs", "kb_fts",
-    "asset_refs", "skipped_files",
+    "files",
+    "nodes",
+    "imports",
+    "edges",
+    "edge_call_sites",
+    "unresolved_refs",
+    "kb_fts",
+    "asset_refs",
+    "skipped_files",
 ];
 
 /// Secondary indexes as a registry so creation, bulk-load drop/recreate,
@@ -22,19 +29,63 @@ pub struct IndexSpec {
 }
 
 pub const SECONDARY_INDEXES: &[IndexSpec] = &[
-    IndexSpec { name: "idx_nodes_file", table: "nodes", create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path)" },
-    IndexSpec { name: "idx_nodes_qname", table: "nodes", create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name)" },
-    IndexSpec { name: "idx_imports_file", table: "imports", create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_path)" },
-    IndexSpec { name: "idx_imports_symbol", table: "imports", create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name)" },
-    IndexSpec { name: "idx_edges_outbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind)" },
-    IndexSpec { name: "idx_edges_inbound", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind)" },
+    IndexSpec {
+        name: "idx_nodes_file",
+        table: "nodes",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path)",
+    },
+    IndexSpec {
+        name: "idx_nodes_qname",
+        table: "nodes",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name)",
+    },
+    IndexSpec {
+        name: "idx_imports_file",
+        table: "imports",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_path)",
+    },
+    IndexSpec {
+        name: "idx_imports_symbol",
+        table: "imports",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_imports_symbol ON imports(file_path, alias, symbol_name)",
+    },
+    IndexSpec {
+        name: "idx_edges_outbound",
+        table: "edges",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_outbound ON edges(src_id, kind)",
+    },
+    IndexSpec {
+        name: "idx_edges_inbound",
+        table: "edges",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_inbound ON edges(dst_id, kind)",
+    },
     // Covering indexes: trace_callers / trace_callees / BFS hops become
     // index-only scans — no bounce back to the edges heap for kind/dst.
-    IndexSpec { name: "idx_edges_src_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_src_cover ON edges(src_id, kind, dst_id, is_semantic)" },
-    IndexSpec { name: "idx_edges_dst_cover", table: "edges", create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_dst_cover ON edges(dst_id, kind, src_id, is_semantic)" },
-    IndexSpec { name: "idx_call_sites_src", table: "edge_call_sites", create_sql: "CREATE INDEX IF NOT EXISTS idx_call_sites_src ON edge_call_sites(src_id, call_line)" },
-    IndexSpec { name: "idx_unresolved_file", table: "unresolved_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)" },
-    IndexSpec { name: "idx_asset_refs_src", table: "asset_refs", create_sql: "CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file)" },
+    IndexSpec {
+        name: "idx_edges_src_cover",
+        table: "edges",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_src_cover ON edges(src_id, kind, dst_id, is_semantic)",
+    },
+    IndexSpec {
+        name: "idx_edges_dst_cover",
+        table: "edges",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_edges_dst_cover ON edges(dst_id, kind, src_id, is_semantic)",
+    },
+    IndexSpec {
+        name: "idx_call_sites_src",
+        table: "edge_call_sites",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_call_sites_src ON edge_call_sites(src_id, call_line)",
+    },
+    IndexSpec {
+        name: "idx_unresolved_file",
+        table: "unresolved_refs",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)",
+    },
+    IndexSpec {
+        name: "idx_asset_refs_src",
+        table: "asset_refs",
+        create_sql: "CREATE INDEX IF NOT EXISTS idx_asset_refs_src ON asset_refs(src_file)",
+    },
 ];
 
 /// Number of secondary indexes — tests assert against this instead of a magic count.
@@ -144,7 +195,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             kind            TEXT NOT NULL,      -- lang::kinds::REF_*
             file_path       TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
             line            INTEGER NOT NULL,
-            enclosing_class TEXT
+            enclosing_class TEXT,
+            resolved_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL
         );
 
         -- Non-code asset metadata: configs, manifests, Dockerfiles, dependency
@@ -159,6 +211,33 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             ref_key  TEXT NOT NULL,
             detail   TEXT,
             line     INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_nodes (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            kb_l0_sig TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_imports (
+            file_path TEXT NOT NULL,
+            module_path TEXT NOT NULL,
+            symbol_name TEXT,
+            alias TEXT,
+            is_wildcard INTEGER NOT NULL,
+            is_reexport INTEGER NOT NULL,
+            line INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_call_sites (
+            src_id TEXT NOT NULL,
+            dst_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            call_line INTEGER,
+            call_expr TEXT,
+            src_file TEXT NOT NULL,
+            PRIMARY KEY (src_id, dst_id, kind, call_line, call_expr)
         );
         ",
     )?;
@@ -184,6 +263,16 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
     if !has_parse_error {
         conn.execute_batch(
             "ALTER TABLE files ADD COLUMN has_parse_error INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let has_resolved_node_id: bool = conn
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('unresolved_refs') WHERE name = 'resolved_node_id'",
+        )?
+        .exists([])?;
+    if !has_resolved_node_id {
+        conn.execute_batch(
+            "ALTER TABLE unresolved_refs ADD COLUMN resolved_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;",
         )?;
     }
     // Migrate: add skipped_files table
@@ -240,6 +329,35 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
     if !has_asset_detail {
         conn.execute_batch("ALTER TABLE asset_refs ADD COLUMN detail TEXT;")?;
     }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS verification_baseline_nodes (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            kb_l0_sig TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_imports (
+            file_path TEXT NOT NULL,
+            module_path TEXT NOT NULL,
+            symbol_name TEXT,
+            alias TEXT,
+            is_wildcard INTEGER NOT NULL,
+            is_reexport INTEGER NOT NULL,
+            line INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_call_sites (
+            src_id TEXT NOT NULL,
+            dst_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            call_line INTEGER,
+            call_expr TEXT,
+            src_file TEXT NOT NULL,
+            PRIMARY KEY (src_id, dst_id, kind, call_line, call_expr)
+        );",
+    )?;
     Ok(())
 }
 
@@ -290,6 +408,48 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Preserve the graph state for post-edit verification. The baseline is
+/// created once and is not overwritten by incremental reindex or watcher
+/// updates. Callers that intentionally start a fresh verification baseline
+/// can use `reset_verification_baseline`.
+pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    let existing: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM verification_baseline_nodes",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing != 0 {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO verification_baseline_nodes
+         (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
+         SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
+         FROM nodes;
+
+         INSERT INTO verification_baseline_imports
+         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
+         SELECT file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line
+         FROM imports;
+
+         INSERT OR REPLACE INTO verification_baseline_call_sites
+         (src_id, dst_id, kind, call_line, call_expr, src_file)
+         SELECT cs.src_id, cs.dst_id, cs.kind, cs.call_line, cs.call_expr, n.file_path
+         FROM edge_call_sites cs
+         JOIN nodes n ON n.id = cs.src_id;",
+    )
+}
+
+pub fn reset_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM verification_baseline_call_sites;
+         DELETE FROM verification_baseline_imports;
+         DELETE FROM verification_baseline_nodes;",
+    )?;
+    snapshot_verification_baseline(conn)
+}
+
 /// Semantic-kind helper retained at the schema boundary for callers that think
 /// in schema terms; the constants live in `lang::kinds`.
 pub fn is_semantic_kind(kind: &str) -> bool {
@@ -300,6 +460,42 @@ pub fn is_semantic_kind(kind: &str) -> bool {
 mod tests {
     use super::*;
     use crate::rows::{EdgeInput, insert_edge};
+
+    #[test]
+    fn verification_baseline_is_not_overwritten_by_snapshot() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py','h','python',1,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes
+             (id, kind, name, qualified_name, file_path, start_line, end_line,
+              start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES ('a.py::old','func','old','a.old','a.py',1,1,0,1,'def old():','')",
+            [],
+        )
+        .unwrap();
+        snapshot_verification_baseline(&conn).unwrap();
+        conn.execute(
+            "UPDATE nodes SET name='new', qualified_name='a.new', kb_l0_sig='def new():'
+             WHERE id='a.py::old'",
+            [],
+        )
+        .unwrap();
+        snapshot_verification_baseline(&conn).unwrap();
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM verification_baseline_nodes WHERE id='a.py::old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "old");
+    }
 
     #[test]
     fn migration_backfills_call_site_evidence_from_existing_edges() {

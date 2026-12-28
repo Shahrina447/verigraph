@@ -390,6 +390,7 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     let stats = indexer::index_repository(&conn, &repo_abs)?;
     resolver::resolve_edges_with_repo(&conn, Some(&repo_abs))?;
     slicer::schema::refresh_call_counts(&conn)?;
+    graphdb::reset_verification_baseline(&conn)?;
     update_project_status(&repo_abs, "indexed")?;
     println!(
         "Done! Indexed: {} | Skipped: {} | Removed: {}",
@@ -545,6 +546,7 @@ fn main() -> Result<()> {
                     s_stats.scip_resolved_inherits
                 );
             }
+            graphdb::reset_verification_baseline(&conn)?;
             let repo = fs::canonicalize(&repo)?;
             update_project_status(&repo, "indexed")?;
         }
@@ -598,8 +600,11 @@ fn main() -> Result<()> {
             let nodes: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
             let edges: i64 = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
             let imports: i64 = conn.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
-            let unresolved: i64 =
-                conn.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| r.get(0))?;
+            let unresolved: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM unresolved_refs WHERE resolved_node_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
             let asset_refs: i64 =
                 conn.query_row("SELECT COUNT(*) FROM asset_refs", [], |r| r.get(0))?;
 

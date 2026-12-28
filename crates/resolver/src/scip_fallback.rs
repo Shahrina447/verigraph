@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use protobuf::Message;
-use rusqlite::{Connection, params};
 use graphdb::rows as db_rows;
 use lang::kinds;
+use protobuf::Message;
+use rusqlite::{Connection, params};
 use scip::types::{Index, SymbolRole};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -158,7 +158,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
     // 4. Resolve remaining unresolved_refs via SCIP occurrences.
     let unresolved: Vec<(i64, String, String, String, String, i64)> = {
         let mut stmt = conn.prepare(
-            "SELECT rowid, src_id, raw_symbol, kind, file_path, line FROM unresolved_refs",
+            "SELECT rowid, src_id, raw_symbol, kind, file_path, line
+             FROM unresolved_refs WHERE resolved_node_id IS NULL",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -199,8 +200,8 @@ pub fn resolve_with_scip(conn: &Connection, scip_path: &Path) -> Result<ScipReso
             },
         )?;
         tx.execute(
-            "DELETE FROM unresolved_refs WHERE rowid = ?1",
-            params![ref_id],
+            "UPDATE unresolved_refs SET resolved_node_id = ?1 WHERE rowid = ?2",
+            params![dst_id, ref_id],
         )?;
         if kind == kinds::REF_CALLS {
             stats.scip_resolved_calls += 1;
@@ -294,9 +295,9 @@ fn pick_matching_occ(occs: &[ScipRefOcc], src_id: &str, raw_symbol: &str) -> Opt
             .iter()
             .filter(|o| o.dst_node_id != src_id && symbol_has_identifier(&o.symbol, tail))
             .min_by_key(|o| o.col)
-        {
-            return Some(m.dst_node_id.clone());
-        }
+    {
+        return Some(m.dst_node_id.clone());
+    }
 
     None
 }
@@ -308,10 +309,7 @@ fn symbol_has_identifier(symbol: &str, identifier: &str) -> bool {
 
     let descriptor = symbol.trim_end_matches(['.', '#']);
     let descriptor = descriptor.strip_suffix("()").unwrap_or(descriptor);
-    descriptor
-        .rsplit(['.', '#', '/', ':'])
-        .next()
-        == Some(identifier)
+    descriptor.rsplit(['.', '#', '/', ':']).next() == Some(identifier)
 }
 
 #[cfg(test)]
@@ -396,7 +394,8 @@ mod tests {
         assert_eq!(conf, 1.0);
         let unresolved_calls: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM unresolved_refs WHERE kind = 'calls'",
+                "SELECT COUNT(*) FROM unresolved_refs
+                 WHERE kind = 'calls' AND resolved_node_id IS NULL",
                 [],
                 |r| r.get(0),
             )
@@ -412,7 +411,9 @@ mod tests {
             dst_node_id: "django/apps/config.py::AppConfig".to_string(),
         };
 
-        assert!(pick_matching_occ(std::slice::from_ref(&occurrence), "caller", "issubclass").is_none());
+        assert!(
+            pick_matching_occ(std::slice::from_ref(&occurrence), "caller", "issubclass").is_none()
+        );
         assert!(pick_matching_occ(std::slice::from_ref(&occurrence), "caller", "Config").is_none());
 
         let exact_occurrence = ScipRefOcc {

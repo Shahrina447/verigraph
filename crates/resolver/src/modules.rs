@@ -21,7 +21,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-
 #[derive(Clone, Default)]
 pub struct TsConfigPaths {
     pub base_url: String,
@@ -61,7 +60,11 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
         .unwrap_or("")
         .trim_start_matches("./")
         .trim_end_matches('/');
-    let base_url = if raw_base_url == "." { String::new() } else { raw_base_url.to_string() };
+    let base_url = if raw_base_url == "." {
+        String::new()
+    } else {
+        raw_base_url.to_string()
+    };
 
     let mut mappings = Vec::new();
 
@@ -87,31 +90,46 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
     if let Ok(packages_dir) = std::fs::read_dir(root.join("packages")) {
         for entry in packages_dir.flatten() {
             let pkg_json_path = entry.path().join("package.json");
-            let Ok(pkg_raw) = std::fs::read_to_string(&pkg_json_path) else { continue };
-            let Ok(pkg_val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) else { continue };
+            let Ok(pkg_raw) = std::fs::read_to_string(&pkg_json_path) else {
+                continue;
+            };
+            let Ok(pkg_val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) else {
+                continue;
+            };
 
-            let pkg_name = pkg_val.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if pkg_name.is_empty() { continue; }
+            let pkg_name = pkg_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if pkg_name.is_empty() {
+                continue;
+            }
 
-            let rel_dir = entry.path()
+            let rel_dir = entry
+                .path()
                 .strip_prefix(root)
                 .unwrap_or(entry.path().as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
 
             // Try exports["excalidraw-source" / "source"] first
-            let source_path = pkg_val.get("exports")
+            let source_path = pkg_val
+                .get("exports")
                 .and_then(|e| e.get("."))
                 .and_then(|e| {
                     e.get("excalidraw-source")
                         .or_else(|| e.get("source"))
-                        .or_else(|| e.get("types"))  // fallback: types points at src
+                        .or_else(|| e.get("types")) // fallback: types points at src
                 })
                 .and_then(|v| v.as_str())
                 .and_then(|s| {
                     // Only use if it points at src/, not dist/
-                    if s.contains("src/") { Some(s.trim_start_matches("./").to_string()) }
-                    else { None }
+                    if s.contains("src/") {
+                        Some(s.trim_start_matches("./").to_string())
+                    } else {
+                        None
+                    }
                 });
 
             // Convention fallback: packages/<pkg>/src/index.ts
@@ -119,7 +137,11 @@ pub fn load_tsconfig_paths(repo_root: Option<&Path>) -> TsConfigPaths {
             let src_exists = root.join(&src_index).exists();
 
             let (target, src_dir) = if let Some(sp) = source_path {
-                let dir = sp.rsplit_once('/').map(|(d, _)| d).unwrap_or("src").to_string();
+                let dir = sp
+                    .rsplit_once('/')
+                    .map(|(d, _)| d)
+                    .unwrap_or("src")
+                    .to_string();
                 (format!("{rel_dir}/{sp}"), format!("{rel_dir}/{dir}"))
             } else if src_exists {
                 (src_index, format!("{rel_dir}/src"))
@@ -158,13 +180,18 @@ impl ModuleIndex {
         for row in rows {
             files.insert(row?);
         }
-        let mut stmt = conn.prepare("SELECT DISTINCT file_path FROM imports WHERE is_reexport = 1")?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT file_path FROM imports WHERE is_reexport = 1")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut reexport_files = HashSet::new();
         for row in rows {
             reexport_files.insert(row?);
         }
-        Ok(Self { files, reexport_files, tsconfig: load_tsconfig_paths(repo_root) })
+        Ok(Self {
+            files,
+            reexport_files,
+            tsconfig: load_tsconfig_paths(repo_root),
+        })
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -246,7 +273,9 @@ impl ModuleIndex {
             for segment in module_path.split('/') {
                 match segment {
                     "" | "." => {}
-                    ".." => { segments.pop(); }
+                    ".." => {
+                        segments.pop();
+                    }
                     other => {
                         // Strip any file extension that the specifier may carry
                         // (TypeScript convention: `import x from './foo.js'`).
@@ -289,10 +318,7 @@ impl ModuleIndex {
 
         // Absolute specifiers stay as-is (Python dotted packages, package
         // names, `@scope/pkg` handled above through aliases).
-        if leading_dots == 0
-            && !module_path.starts_with("./")
-            && !module_path.starts_with("../")
-        {
+        if leading_dots == 0 && !module_path.starts_with("./") && !module_path.starts_with("../") {
             let absolute = module_path
                 .trim_start_matches("crate::")
                 .trim_start_matches("self::")
@@ -377,7 +403,9 @@ fn dir_of(file: &str) -> Option<&str> {
 }
 
 fn dir_segments(file: &str) -> Vec<String> {
-    dir_of(file).map(|dir| dir.split('/').map(str::to_string).collect()).unwrap_or_default()
+    dir_of(file)
+        .map(|dir| dir.split('/').map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Rust crate root guess: the `/src` directory containing the importer.

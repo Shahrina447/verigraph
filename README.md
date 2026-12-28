@@ -9,7 +9,7 @@ Verigraph is a local Rust code graph indexer and MCP server. It parses source fi
 - **Storage:** SQLite, including FTS5 for symbol search. Application data contains a central `registry.db` plus one graph database per canonical repository under `repos/repo-<hash>.db`. Linux uses `$XDG_DATA_HOME/verigraph` or `~/.local/share/verigraph`, macOS uses `~/Library/Application Support/verigraph`, and Windows uses `%LOCALAPPDATA%\verigraph\data`. Cache directories are not used for the active database. Pass `--db PATH` to override the project database location.
 - **Serving:** an MCP server over stdio. There is no HTTP graph API in this repository.
 - **Web UI:** `ui/` contains a Next.js starter page and unconnected graph-viewer components. It is not currently a usable Verigraph UI. The components import `@xyflow/react`, which is absent from `ui/package.json` and its lockfile.
-- **Verification:** the verifier parses Python, JavaScript, JSX, TypeScript, and TSX files. It compares an edited file with the stored graph snapshot to report syntax issues, removed or renamed symbols, call-arity changes, and broken local imports. It does not itself run tests or update the index.
+- **Verification:** the verifier parses Python, JavaScript, JSX, TypeScript, and TSX files. It compares an edited file with a preserved baseline snapshot to report syntax issues, removed or renamed symbols, call-arity and constructor changes, keyword-parameter incompatibilities, and broken local imports. It does not itself run tests or update the index.
 
 The implementation is static analysis, not a compiler or language server. Dynamic dispatch, reflection, generated code, macro expansion, and unresolved or ambiguous references can result in missing or approximate graph edges. SCIP can add resolved facts when an external `.scip` index is supplied.
 
@@ -92,14 +92,14 @@ The server registers these nine tools:
 | `verigraph_stats` | Returns file/node/edge/unresolved counts and the resolved call/inheritance reference rate. |
 | `verigraph_search_symbol` | Searches names and qualified names with FTS5, with a `LIKE` fallback. Optional vector reranking is available in an embeddings-enabled build when compatible vectors exist in the database. |
 | `verigraph_slice_context` | Returns a one- or multi-target subgraph context bundle, packed into a shared token budget. Optional config assets use a reserved part of the budget. |
-| `verigraph_verify_file` | Checks an edited Python, JavaScript, or TypeScript file against the indexed graph snapshot. |
+| `verigraph_verify_file` | Checks an edited Python, JavaScript, or TypeScript file against a preserved baseline snapshot and reports checked-node/call-site coverage. |
 | `verigraph_trace_callers` | Traverses inbound call edges up to the requested depth. |
 | `verigraph_trace_callees` | Traverses outbound call edges up to the requested depth. |
 | `verigraph_reindex_file` | Re-indexes one supported source or manifest file and resolves graph edges if it changed. |
 | `verigraph_find_dead_code` | Lists possible unreferenced functions/classes after excluding common entry points and, by default, test paths. Treat results as candidates, not proof of dead code. |
 | `verigraph_find_hotspots` | Ranks functions/classes by call/inheritance fan-in and total degree. |
 
-A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for supported source edits or `reindex_file` to refresh the stored graph. Verification uses the pre-edit graph for comparison, so reindexing before verification removes the old baseline.
+A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for supported source edits or `reindex_file` to refresh the live graph. Verification reports coverage and uses a preserved pre-edit baseline; reindexing or watch updates do not overwrite that baseline within the server session.
 
 ## Indexing and resolution
 

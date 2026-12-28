@@ -81,12 +81,13 @@ impl CallNodeIndex {
             by_file_name.insert((file_path.clone(), name.clone()), id.clone());
             if kind == "func"
                 && let Some((_, scoped_name)) = id.split_once("::")
-                    && let Some((class_name, _)) = scoped_name
-                        .rsplit_once('.')
-                {
-                    by_class_name
-                        .insert((format!("{file_path}::{class_name}"), name.clone()), id.clone());
-                }
+                && let Some((class_name, _)) = scoped_name.rsplit_once('.')
+            {
+                by_class_name.insert(
+                    (format!("{file_path}::{class_name}"), name.clone()),
+                    id.clone(),
+                );
+            }
 
             insert_unique(&mut global_by_name, name.clone(), &id);
             if let Some((pkg_dir, _)) = file_path.rsplit_once('/')
@@ -148,6 +149,17 @@ pub fn resolve_edges_with_repo(
     let call_nodes = CallNodeIndex::load(conn)?;
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
+    // Re-resolution must rebuild semantic edges without treating resolved
+    // references as consumed evidence. Keeping resolved_node_id on
+    // unresolved_refs/imports lets incremental reindexes re-resolve callers
+    // after their target files change.
+    conn.execute(
+        "DELETE FROM edges
+         WHERE kind IN ('calls', 'symbol_import', 'imports', 'inherits')",
+        [],
+    )?;
+    conn.execute("UPDATE imports SET resolved_node_id = NULL", [])?;
+    conn.execute("UPDATE unresolved_refs SET resolved_node_id = NULL", [])?;
     let mut stats = ResolveStats {
         resolved_calls: 0,
         resolved_imports: 0,
@@ -166,9 +178,7 @@ pub fn resolve_edges_with_repo(
             "SELECT id, file_path, module_path, symbol_name
              FROM imports WHERE resolved_node_id IS NULL",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
@@ -180,8 +190,7 @@ pub fn resolve_edges_with_repo(
             stats.external_skipped += 1;
             continue;
         }
-        let file_target =
-            resolve_module_symbol(conn, &index, &file_path, &module_path, None, 0)?;
+        let file_target = resolve_module_symbol(conn, &index, &file_path, &module_path, None, 0)?;
         let sym_target = match symbol_name.as_deref() {
             Some(_) => resolve_module_symbol(
                 conn,
@@ -237,7 +246,7 @@ pub fn resolve_edges_with_repo(
     let inherits: Vec<(i64, String, String, String)> = {
         let mut stmt = conn.prepare(
             "SELECT rowid, src_id, raw_symbol, file_path
-             FROM unresolved_refs WHERE kind = ?1",
+             FROM unresolved_refs WHERE kind = ?1 AND resolved_node_id IS NULL",
         )?;
         let rows = stmt.query_map(params![kinds::REF_INHERITS], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -246,24 +255,18 @@ pub fn resolve_edges_with_repo(
     };
 
     for (ref_id, src_id, raw_symbol, file_path) in inherits {
-        let inherits_head = raw_symbol
-            .split(['.', ':', '/'])
-            .next()
-            .unwrap_or("");
+        let inherits_head = raw_symbol.split(['.', ':', '/']).next().unwrap_or("");
         if lang::external::is_external_module(inherits_head) {
             stats.external_skipped += 1;
             continue;
         }
         let target = match raw_symbol.split_once('.') {
-            Some((head, attr)) => {
-                find_imported_target(conn, &index, &file_path, head, Some(attr))?
-            }
-            None => find_node(conn, &format!("{file_path}::{raw_symbol}"))?
-                .or_else(|| {
-                    find_imported_target(conn, &index, &file_path, &raw_symbol, None)
-                        .ok()
-                        .flatten()
-                }),
+            Some((head, attr)) => find_imported_target(conn, &index, &file_path, head, Some(attr))?,
+            None => find_node(conn, &format!("{file_path}::{raw_symbol}"))?.or_else(|| {
+                find_imported_target(conn, &index, &file_path, &raw_symbol, None)
+                    .ok()
+                    .flatten()
+            }),
         };
         if let Some(dst_id) = target {
             // Route through the guarded writer: a class inheriting itself is
@@ -279,8 +282,8 @@ pub fn resolve_edges_with_repo(
                 )?;
                 stats.resolved_inherits += 1;
                 conn.execute(
-                    "DELETE FROM unresolved_refs WHERE rowid = ?1",
-                    params![ref_id],
+                    "UPDATE unresolved_refs SET resolved_node_id = ?1 WHERE rowid = ?2",
+                    params![dst_id, ref_id],
                 )?;
             }
         } else {
@@ -292,7 +295,7 @@ pub fn resolve_edges_with_repo(
     let calls: Vec<(i64, String, String, String, i64, Option<String>)> = {
         let mut stmt = conn.prepare(
             "SELECT rowid, src_id, raw_symbol, file_path, line, enclosing_class
-             FROM unresolved_refs WHERE kind = ?1",
+             FROM unresolved_refs WHERE kind = ?1 AND resolved_node_id IS NULL",
         )?;
         let rows = stmt.query_map(params![kinds::REF_CALLS], |r| {
             Ok((
@@ -333,19 +336,6 @@ pub fn resolve_edges_with_repo(
             continue;
         }
 
-        // Skip Python built-ins (len, str, isinstance, etc.) — these are never
-        // indexed nodes. Only apply to Python files; other languages have their
-        // own built-in name spaces and may legitimately define these names.
-        if file_path.ends_with(".py") && lang::external::is_python_builtin(&call_head) {
-            stats.external_skipped += 1;
-            stats.dropped_builtin += 1;
-            continue;
-        }
-
-        if lang::external::is_external_module(&call_head) {
-            stats.external_skipped += 1;
-            continue;
-        }
         let resolution = resolve_call(
             conn,
             &index,
@@ -371,14 +361,26 @@ pub fn resolve_edges_with_repo(
                 )?;
                 stats.resolved_calls += 1;
                 conn.execute(
-                    "DELETE FROM unresolved_refs WHERE rowid = ?1",
-                    params![ref_id],
+                    "UPDATE unresolved_refs SET resolved_node_id = ?1 WHERE rowid = ?2",
+                    params![dst_id, ref_id],
                 )?;
             }
             CallResolution::Dropped {
                 ambiguous,
                 unknown_receiver,
             } => {
+                // A built-in name is external only when it has no local
+                // resolution. This permits local definitions such as
+                // `def open(...)` to take precedence over Python built-ins.
+                if file_path.ends_with(".py") && lang::external::is_python_builtin(&call_head) {
+                    stats.external_skipped += 1;
+                    stats.dropped_builtin += 1;
+                    continue;
+                }
+                if lang::external::is_external_module(&call_head) {
+                    stats.external_skipped += 1;
+                    continue;
+                }
                 stats.dropped_external_or_ambiguous += 1;
                 if ambiguous {
                     stats.dropped_ambiguous += 1;
@@ -448,7 +450,10 @@ fn resolve_call(
                 }
             }
         }
-        return Ok(CallResolution::Dropped { ambiguous: false, unknown_receiver: true });
+        return Ok(CallResolution::Dropped {
+            ambiguous: false,
+            unknown_receiver: true,
+        });
     }
 
     // ── Tier 1: super().method() — walk inheritance chain ────────────────────
@@ -459,7 +464,10 @@ fn resolve_call(
                 return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
             }
         }
-        return Ok(CallResolution::Dropped { ambiguous: false, unknown_receiver: true });
+        return Ok(CallResolution::Dropped {
+            ambiguous: false,
+            unknown_receiver: true,
+        });
     }
 
     if let Some(method) = attr {
@@ -484,16 +492,20 @@ fn resolve_call(
             Some(None) => ambiguous = true,
             None => {}
         }
-        return Ok(CallResolution::Dropped { ambiguous, unknown_receiver: true });
+        return Ok(CallResolution::Dropped {
+            ambiguous,
+            unknown_receiver: true,
+        });
     }
 
     // ── Bare call resolution — in priority / confidence order ─────────────────
 
     // Tier 1: enclosing class method (same-file exact).
     if let Some(class_name) = enclosing_class
-        && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}")) {
-            return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
-        }
+        && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}"))
+    {
+        return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
+    }
     // Tier 1: same-file module-level symbol.
     if let Some(id) = call_nodes.find(file_path, head) {
         return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
@@ -520,12 +532,17 @@ fn resolve_call(
         }
     }
 
-    Ok(CallResolution::Dropped { ambiguous, unknown_receiver: false })
+    Ok(CallResolution::Dropped {
+        ambiguous,
+        unknown_receiver: false,
+    })
 }
 
 fn is_typescript_path(file_path: &str) -> bool {
     matches!(
-        Path::new(file_path).extension().and_then(|ext| ext.to_str()),
+        Path::new(file_path)
+            .extension()
+            .and_then(|ext| ext.to_str()),
         Some("ts" | "tsx")
     )
 }
@@ -604,13 +621,9 @@ fn find_in_parents(
             continue;
         }
         let parents: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT dst_id FROM edges WHERE src_id = ?1 AND kind = ?2",
-            )?;
-            let rows = stmt.query_map(
-                params![current, kinds::EDGE_INHERITS],
-                |r| r.get(0),
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT dst_id FROM edges WHERE src_id = ?1 AND kind = ?2")?;
+            let rows = stmt.query_map(params![current, kinds::EDGE_INHERITS], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for parent_id in parents {
@@ -661,10 +674,7 @@ fn find_same_package_match(
 /// Last resort: if exactly one node with this name exists in the whole repo,
 /// resolve it. If 0 or 2+, return None (ambiguous or external).
 fn find_global_match(call_nodes: &CallNodeIndex, symbol_name: &str) -> Option<Option<String>> {
-    call_nodes
-        .global_by_name
-        .get(symbol_name)
-        .cloned()
+    call_nodes.global_by_name.get(symbol_name).cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -758,9 +768,9 @@ fn find_imported_target(
                 } else if module_path == head
                     && let Some(id) =
                         resolve_module_symbol(conn, index, file_path, &module_path, None, 0)?
-                    {
-                        return Ok(Some(id));
-                    }
+                {
+                    return Ok(Some(id));
+                }
             }
         }
     }
@@ -841,10 +851,7 @@ fn resolve_module_symbol(
                                  LIMIT 1",
                             )?
                             .query_row(params![cand, barrel_sym], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, Option<String>>(1)?,
-                                ))
+                                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
                             })
                             .optional()?
                         {
@@ -951,8 +958,14 @@ mod tests {
         .unwrap();
 
         let stats = resolve_edges(&conn).unwrap();
-        assert_eq!(stats.resolved_imports, 1, "file-level include edge to src/util.h");
-        assert_eq!(stats.resolved_calls, 1, "call resolves to sibling src/util.c::helper");
+        assert_eq!(
+            stats.resolved_imports, 1,
+            "file-level include edge to src/util.h"
+        );
+        assert_eq!(
+            stats.resolved_calls, 1,
+            "call resolves to sibling src/util.c::helper"
+        );
 
         let call_dst: String = conn
             .query_row(
@@ -964,12 +977,17 @@ mod tests {
         assert_eq!(call_dst, "src/util.c::helper");
         let unresolved: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM unresolved_refs WHERE src_id = 'src/main.c::run' AND kind = 'calls'",
+                "SELECT COUNT(*) FROM unresolved_refs
+                 WHERE src_id = 'src/main.c::run' AND kind = 'calls'
+                   AND resolved_node_id IS NULL",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(unresolved, 0, "resolved calls should leave no unresolved row");
+        assert_eq!(
+            unresolved, 0,
+            "resolved calls should leave no unresolved row"
+        );
         let import_dst: String = conn
             .query_row(
                 "SELECT dst_id FROM edges WHERE kind = 'imports' AND src_id = 'file::src/main.c'",
@@ -1026,7 +1044,8 @@ mod tests {
         assert_eq!(dst, "m.py::Grand.helper");
         let unresolved_inherits: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM unresolved_refs WHERE kind = 'inherits'",
+                "SELECT COUNT(*) FROM unresolved_refs
+                 WHERE kind = 'inherits' AND resolved_node_id IS NULL",
                 [],
                 |r| r.get(0),
             )
@@ -1078,6 +1097,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn local_open_shadows_python_builtin() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py','h','python',100,0), ('b.py','h','python',100,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line,
+             start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES
+             ('a.py::open','func','open','a.open','a.py',1,2,0,20,'def open(path):',''),
+             ('b.py::main','func','main','b.main','b.py',1,2,0,20,'def main():','')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_refs (src_id, raw_symbol, kind, file_path, line, enclosing_class)
+             VALUES ('b.py::main','open','calls','b.py',2,NULL)",
+            [],
+        )
+        .unwrap();
+
+        let stats = resolve_edges(&conn).unwrap();
+        let dst: String = conn
+            .query_row(
+                "SELECT dst_id FROM edges WHERE src_id='b.py::main' AND kind='calls'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst, "a.py::open");
+        assert_eq!(stats.dropped_builtin, 0);
     }
 
     #[test]
@@ -1176,7 +1233,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(jsx_ref_count, 1, "a JSX component must not use global fallback");
+        assert_eq!(
+            jsx_ref_count, 1,
+            "a JSX component must not use global fallback"
+        );
     }
 
     #[test]

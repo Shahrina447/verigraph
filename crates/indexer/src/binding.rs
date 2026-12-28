@@ -32,9 +32,10 @@ pub fn lookup<'a>(stack: &'a BindingStack, name: &str) -> Option<&'a str> {
 pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
     // Case 1: `head.tail` where `head` is a bound variable.
     if let Some((head, tail)) = raw_symbol.split_once('.')
-        && let Some(ty) = lookup(stack, head) {
-            return format!("{ty}.{tail}");
-        }
+        && let Some(ty) = lookup(stack, head)
+    {
+        return format!("{ty}.{tail}");
+    }
 
     // Case 2: `self.field.rest` or `cls.field.rest` — head is self/cls,
     // so look up the next segment (`field`) in the binding stack.
@@ -43,9 +44,10 @@ pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
         .or_else(|| raw_symbol.strip_prefix("cls."))
     {
         if let Some((field, rest)) = without_self.split_once('.')
-            && let Some(ty) = lookup(stack, field) {
-                return format!("{ty}.{rest}");
-            }
+            && let Some(ty) = lookup(stack, field)
+        {
+            return format!("{ty}.{rest}");
+        }
     }
 
     raw_symbol
@@ -55,10 +57,7 @@ pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
 /// TS/JS `new` expressions funnel through the same policy).
 pub fn record_constructor(scope: &mut Bindings, name: &str, constructor: &str) {
     let tail = constructor.rsplit('.').next().unwrap_or(constructor);
-    let starts_upper = tail
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase());
+    let starts_upper = tail.chars().next().is_some_and(|c| c.is_ascii_uppercase());
     // Store the full constructor expression (may be module-qualified) so the
     // resolver can still route imported classes; the uppercase check only
     // guards the final identifier.

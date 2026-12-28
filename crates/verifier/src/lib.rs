@@ -25,6 +25,15 @@ pub struct VerificationReport {
     pub status: String,
     pub diagnostics: Vec<Diagnostic>,
     pub latency_ms: f64,
+    pub coverage: VerificationCoverage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerificationCoverage {
+    pub indexed_nodes_checked: usize,
+    pub call_sites_checked: usize,
+    pub status: String,
+    pub message: String,
 }
 
 /// Re-parse one edited file and compare it with the live graph snapshot.
@@ -41,9 +50,18 @@ pub fn verify_file(
         bail!("file_path must be a normalized path relative to the repository");
     }
 
-    let full_path = repo_root.join(rel);
-    let source =
-        fs::read(&full_path).with_context(|| format!("reading {}", full_path.display()))?;
+    let canonical_root = repo_root
+        .canonicalize()
+        .with_context(|| format!("canonicalizing repository {}", repo_root.display()))?;
+    let full_path = canonical_root.join(rel);
+    let canonical_full_path = full_path
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {}", full_path.display()))?;
+    canonical_full_path
+        .strip_prefix(&canonical_root)
+        .map_err(|_| anyhow::anyhow!("file_path escapes the repository"))?;
+    let source = fs::read(&canonical_full_path)
+        .with_context(|| format!("reading {}", canonical_full_path.display()))?;
     let parsed =
         parse_file(rel_path, &source).with_context(|| format!("parsing edited file {rel_path}"))?;
 
@@ -84,6 +102,8 @@ pub fn verify_file(
         parsed.nodes().iter().map(|n| (n.id.as_str(), n)).collect();
     let current_nodes = parsed.nodes();
     let indexed_ids: HashSet<&str> = indexed.iter().map(|node| node.id.as_str()).collect();
+    let indexed_nodes_checked = indexed.len();
+    let mut call_sites_checked = 0usize;
 
     for old in &indexed {
         if current_by_id.contains_key(old.id.as_str()) {
@@ -118,6 +138,7 @@ pub fn verify_file(
             });
         } else {
             for dependent in dependents {
+                call_sites_checked += 1;
                 diagnostics.push(Diagnostic {
                     kind: kind.into(),
                     file: dependent.file,
@@ -156,8 +177,40 @@ pub fn verify_file(
             continue;
         }
 
-        for dependent in load_call_sites(conn, &old.id)? {
-            let Some(actual) = call_argument_count_at_site(repo_root, &dependent, &old.name)?
+        let constructor_class_id = if old.name == "__init__" {
+            old.qualified_name
+                .rsplit_once('.')
+                .map(|(class_name, _)| class_name)
+        } else {
+            None
+        };
+        let call_sites = if let Some(class_name) = constructor_class_id {
+            let file_path = old.id.split_once("::").map(|(file, _)| file).unwrap_or("");
+            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE file_path=?1 AND name=?2")?;
+            let class_ids: Vec<String> = stmt
+                .query_map(params![file_path, class_name], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut sites = Vec::new();
+            for class_id in class_ids {
+                sites.extend(load_call_sites(conn, &class_id)?);
+            }
+            sites
+        } else {
+            load_call_sites(conn, &old.id)?
+        };
+
+        let call_symbol = if old.name == "__init__" {
+            constructor_class_id
+                .unwrap_or(&old.name)
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&old.name)
+        } else {
+            &old.name
+        };
+        for dependent in call_sites {
+            call_sites_checked += 1;
+            let Some(actual) = call_argument_count_at_site(repo_root, &dependent, call_symbol)?
             else {
                 continue;
             };
@@ -178,6 +231,80 @@ pub fn verify_file(
                         format_arity(new_required, new_max)
                     ),
                 });
+            }
+        }
+    }
+
+    // Parameter renames and removals can break keyword callers even when
+    // positional arity is unchanged.
+    for old in &indexed {
+        let Some(current) = current_by_id.get(old.id.as_str()) else {
+            continue;
+        };
+        let Some(old_params) = signature_parameters(&old.kb_l0_sig) else {
+            continue;
+        };
+        let Some(new_params) = signature_parameters(&current.kb_l0_sig) else {
+            continue;
+        };
+        if old_params == new_params {
+            continue;
+        }
+
+        let constructor_class_id = if old.name == "__init__" {
+            old.qualified_name
+                .rsplit_once('.')
+                .map(|(class_name, _)| class_name)
+        } else {
+            None
+        };
+        let call_sites = if let Some(class_name) = constructor_class_id {
+            let file_path = old.id.split_once("::").map(|(file, _)| file).unwrap_or("");
+            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE file_path=?1 AND name=?2")?;
+            let class_ids: Vec<String> = stmt
+                .query_map(params![file_path, class_name], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut sites = Vec::new();
+            for class_id in class_ids {
+                sites.extend(load_call_sites(conn, &class_id)?);
+            }
+            sites
+        } else {
+            load_call_sites(conn, &old.id)?
+        };
+        let call_symbol = if old.name == "__init__" {
+            constructor_class_id
+                .unwrap_or(&old.name)
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&old.name)
+        } else {
+            &old.name
+        };
+
+        for dependent in call_sites {
+            call_sites_checked += 1;
+            let dependent_file = dependent.file.clone();
+            let dependent_line = dependent.line;
+            let Some(keywords) = call_keyword_names_at_site(repo_root, &dependent, call_symbol)?
+            else {
+                continue;
+            };
+            for keyword in keywords {
+                if old_params.contains(&keyword) && !new_params.contains(&keyword) {
+                    diagnostics.push(Diagnostic {
+                        kind: "arity_mismatch".into(),
+                        file: dependent_file.clone(),
+                        line: dependent_line,
+                        symbol: old.name.clone(),
+                        expected: "updated keyword parameter name".into(),
+                        actual: format!("keyword {keyword}"),
+                        message: format!(
+                            "Call uses keyword '{keyword}', which is no longer accepted by '{}'.",
+                            old.name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -213,6 +340,22 @@ pub fn verify_file(
     }
 
     deduplicate_diagnostics(&mut diagnostics);
+    let coverage_status = if call_sites_checked == 0 {
+        "limited"
+    } else {
+        "checked"
+    };
+    let coverage_message = if call_sites_checked == 0 {
+        format!(
+            "0 callers checked; {} indexed nodes checked",
+            indexed_nodes_checked
+        )
+    } else {
+        format!(
+            "{} indexed nodes checked; {} call sites checked",
+            indexed_nodes_checked, call_sites_checked
+        )
+    };
     Ok(VerificationReport {
         status: if diagnostics.is_empty() {
             "pass"
@@ -222,6 +365,12 @@ pub fn verify_file(
         .into(),
         diagnostics,
         latency_ms: started.elapsed().as_secs_f64() * 1_000.0,
+        coverage: VerificationCoverage {
+            indexed_nodes_checked,
+            call_sites_checked,
+            status: coverage_status.to_string(),
+            message: coverage_message,
+        },
     })
 }
 
@@ -229,13 +378,40 @@ struct IndexedNode {
     id: String,
     kind: String,
     name: String,
+    qualified_name: String,
     start_line: i64,
     kb_l0_sig: String,
 }
 
 fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>> {
+    let baseline_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_nodes",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if baseline_count > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, qualified_name, start_line, kb_l0_sig
+             FROM verification_baseline_nodes WHERE file_path = ?1
+               AND kind IN ('func', 'class', 'interface', 'type')",
+        )?;
+        return Ok(stmt
+            .query_map(params![file], |row| {
+                Ok(IndexedNode {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    name: row.get(2)?,
+                    qualified_name: row.get(3)?,
+                    start_line: row.get(4)?,
+                    kb_l0_sig: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, start_line, kb_l0_sig
+        "SELECT id, kind, name, qualified_name, start_line, kb_l0_sig
          FROM nodes WHERE file_path = ?1
            AND kind IN ('func', 'class', 'interface', 'type')",
     )?;
@@ -245,14 +421,40 @@ fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>>
                 id: row.get(0)?,
                 kind: row.get(1)?,
                 name: row.get(2)?,
-                start_line: row.get(3)?,
-                kb_l0_sig: row.get(4)?,
+                qualified_name: row.get(3)?,
+                start_line: row.get(4)?,
+                kb_l0_sig: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn load_indexed_imports(conn: &Connection, file: &str) -> Result<Vec<ImportRow>> {
+    let baseline_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_imports",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if baseline_count > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
+             FROM verification_baseline_imports WHERE file_path = ?1",
+        )?;
+        return Ok(stmt
+            .query_map(params![file], |row| {
+                Ok(ImportRow {
+                    module_path: row.get(0)?,
+                    symbol_name: row.get(1)?,
+                    alias: row.get(2)?,
+                    is_wildcard: row.get::<_, i64>(3)? != 0,
+                    is_reexport: row.get::<_, i64>(4)? != 0,
+                    line: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     let mut stmt = conn.prepare(
         "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
          FROM imports WHERE file_path = ?1",
@@ -277,6 +479,32 @@ struct Dependent {
 }
 
 fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
+    let baseline_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_call_sites",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if baseline_count > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT src_file, call_line
+             FROM verification_baseline_call_sites
+             WHERE dst_id = ?1 AND kind = 'calls'",
+        )?;
+        let call_sites = stmt
+            .query_map(params![node_id], |row| {
+                Ok(Dependent {
+                    file: row.get(0)?,
+                    line: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut all = call_sites;
+        all.sort_by(|a, b| (&a.file, &a.line).cmp(&(&b.file, &b.line)));
+        all.dedup_by(|a, b| a.file == b.file && a.line == b.line);
+        return Ok(all);
+    }
     let mut stmt = conn.prepare(
         "SELECT DISTINCT n.file_path, cs.call_line
          FROM edge_call_sites cs
@@ -298,6 +526,28 @@ fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
 }
 
 fn load_call_sites(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
+    let baseline_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_call_sites",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if baseline_count > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT src_file, call_line
+             FROM verification_baseline_call_sites
+             WHERE dst_id = ?1 AND kind = 'calls'",
+        )?;
+        return Ok(stmt
+            .query_map(params![node_id], |row| {
+                Ok(Dependent {
+                    file: row.get(0)?,
+                    line: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     let mut stmt = conn.prepare(
         "SELECT n.file_path, cs.call_line
          FROM edge_call_sites cs
@@ -472,6 +722,75 @@ fn collect_syntax_errors(node: Node<'_>, source: &[u8], output: &mut Vec<(i64, S
     }
 }
 
+fn find_call_keyword_names(
+    node: Node<'_>,
+    source: &[u8],
+    line: usize,
+    symbol: &str,
+) -> Option<HashSet<String>> {
+    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
+        if let Some(function) = node.child_by_field_name("function")
+            && let Ok(function_name) = function.utf8_text(source)
+        {
+            let called_name = function_name.trim().rsplit(['.', ':']).next()?;
+            if called_name == symbol
+                && let Some(arguments) = node.child_by_field_name("arguments")
+            {
+                let mut names = HashSet::new();
+                let mut cursor = arguments.walk();
+                for child in arguments.named_children(&mut cursor) {
+                    if child.kind() == "keyword_argument"
+                        && let Some(name) = child.child_by_field_name("name")
+                        && let Ok(name) = name.utf8_text(source)
+                    {
+                        names.insert(name.to_string());
+                    }
+                }
+                return Some(names);
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(names) = find_call_keyword_names(child, source, line, symbol) {
+            return Some(names);
+        }
+    }
+    None
+}
+
+fn call_keyword_names_at_site(
+    repo_root: &Path,
+    site: &Dependent,
+    symbol: &str,
+) -> Result<Option<HashSet<String>>> {
+    let path = Path::new(&site.file);
+    let Some(language) = language_for_path(path) else {
+        return Ok(None);
+    };
+    if path.extension().and_then(|ext| ext.to_str()) != Some("py") {
+        return Ok(None);
+    }
+    let source = fs::read(repo_root.join(path)).with_context(|| {
+        format!(
+            "reading dependent keyword call-site file {}",
+            path.display()
+        )
+    })?;
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let Some(tree) = parser.parse(&source, None) else {
+        return Ok(None);
+    };
+    Ok(find_call_keyword_names(
+        tree.root_node(),
+        &source,
+        site.line as usize,
+        symbol,
+    ))
+}
+
 fn find_call_argument_count(
     node: Node<'_>,
     source: &[u8],
@@ -498,6 +817,29 @@ fn find_call_argument_count(
         }
     }
     None
+}
+
+fn signature_parameters(signature: &str) -> Option<HashSet<String>> {
+    let open = signature.find('(')?;
+    let close = matching_paren(signature, open)?;
+    let params = &signature[open + 1..close];
+    let mut names = HashSet::new();
+    for parameter in split_top_level(params, ',') {
+        let parameter = parameter.trim();
+        if parameter.is_empty() || parameter == "/" || parameter == "*" {
+            continue;
+        }
+        let name = parameter
+            .trim_start_matches('*')
+            .split([':', '=', '?'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() && name != "self" && name != "cls" {
+            names.insert(name.to_string());
+        }
+    }
+    Some(names)
 }
 
 fn matching_paren(value: &str, open: usize) -> Option<usize> {
@@ -807,6 +1149,108 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| { d.kind == "renamed_export" && d.file == "caller.py" && d.line == 3 })
+        );
+    }
+
+    #[test]
+    fn new_required_init_parameter_reports_constructor_call() {
+        let root = std::env::temp_dir().join(format!(
+            "verigraph-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("api.py"),
+            "class Target:\n    def __init__(self, value):\n        self.value = value\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller.py"),
+            "from api import Target\ndef run():\n    return Target(1)\n",
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        let api = parse_file(
+            "api.py",
+            std::fs::read(root.join("api.py")).unwrap().as_slice(),
+        )
+        .unwrap();
+        let caller = parse_file(
+            "caller.py",
+            std::fs::read(root.join("caller.py")).unwrap().as_slice(),
+        )
+        .unwrap();
+        write_parsed_file(&conn, &api, "api-h1", 0).unwrap();
+        write_parsed_file(&conn, &caller, "caller-h1", 0).unwrap();
+
+        let class_id: String = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE file_path='api.py' AND name='Target'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let caller_id: String = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE file_path='caller.py' AND name='run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO edges (src_id,dst_id,kind,call_line,call_expr,confidence,source_tier)
+             VALUES (?1,?2,'calls',3,'Target(1)',1.0,'test')",
+            params![caller_id, class_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edge_call_sites (src_id,dst_id,kind,call_line,call_expr)
+             VALUES (?1,?2,'calls',3,'Target(1)')",
+            params![caller_id, class_id],
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("api.py"),
+            "class Target:\n    def __init__(self, value, required):\n        self.value = value\n",
+        )
+        .unwrap();
+        let report = verify_file(&conn, &root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch"),
+            "constructor signature change should report arity mismatch, got {:?}",
+            report.diagnostics
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renamed_keyword_parameter_reports_incompatible_call() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(value=1)\n",
+        );
+        fixture.edit(
+            "api.py",
+            "def target(replacement):\n    return replacement\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.kind == "arity_mismatch" && diagnostic.actual.contains("keyword value")
+            }),
+            "expected keyword parameter diagnostic, got {:?}",
+            report.diagnostics
         );
     }
 

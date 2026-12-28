@@ -51,8 +51,7 @@ pub const CALL_SITE_INSERT: &str = "INSERT OR IGNORE INTO edge_call_sites
     (src_id, dst_id, kind, call_line, call_expr)
      VALUES (?1, ?2, ?3, ?4, COALESCE(?5, ''))";
 
-pub const IMPORT_RESOLVE_UPDATE: &str =
-    "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2";
+pub const IMPORT_RESOLVE_UPDATE: &str = "UPDATE imports SET resolved_node_id = ?1 WHERE id = ?2";
 
 /// FTS rows are derived from `nodes` after parsing: exactly one row per
 /// non-file node, immune to duplicate definitions.

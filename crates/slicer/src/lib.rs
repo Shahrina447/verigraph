@@ -36,7 +36,14 @@ pub fn slice_context(
     include_configs: bool,
 ) -> Result<ContextSlice> {
     let target_ids = [target_id.to_string()];
-    slice_multi(conn, repo_root, &target_ids, budget_tokens, max_hops, include_configs)
+    slice_multi(
+        conn,
+        repo_root,
+        &target_ids,
+        budget_tokens,
+        max_hops,
+        include_configs,
+    )
 }
 
 pub type SliceBundle = ContextSlice;
@@ -72,7 +79,9 @@ pub fn slice_multi(
     let in_sql = if include_configs {
         format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds})")
     } else {
-        format!("SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds}) AND is_semantic = 1")
+        format!(
+            "SELECT src_id, kind FROM edges WHERE dst_id = ?1 AND kind IN ({semantic_kinds}) AND is_semantic = 1"
+        )
     };
     let mut out_stmt = conn.prepare_cached(&out_sql)?;
     let mut in_stmt = conn.prepare_cached(&in_sql)?;
@@ -227,13 +236,15 @@ pub fn slice_multi(
 
         // Source files of all target nodes (deduplicated).
         let target_files: Vec<String> = {
-            let mut stmt = conn.prepare_cached("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
+            let mut stmt =
+                conn.prepare_cached("SELECT DISTINCT file_path FROM nodes WHERE id = ?1")?;
             let mut files: Vec<String> = Vec::new();
             for tid in target_ids {
                 if let Ok(file_path) = stmt.query_row(params![tid], |r| r.get::<_, String>(0))
-                    && !files.contains(&file_path) {
-                        files.push(file_path);
-                    }
+                    && !files.contains(&file_path)
+                {
+                    files.push(file_path);
+                }
             }
             files
         };
@@ -310,26 +321,39 @@ fn fetch_node(conn: &Connection, node_id: &str) -> Result<Option<RawNode>> {
              FROM nodes WHERE id = ?1",
         )?
         .query_row(params![node_id], |r| {
-                Ok(RawNode {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    qualified_name: r.get(2)?,
-                    file_path: r.get(3)?,
-                    start_line: r.get(4)?,
-                    end_line: r.get(5)?,
-                    start_byte: r.get::<_, i64>(6)?.max(0) as usize,
-                    end_byte: r.get::<_, i64>(7)?.max(0) as usize,
-                    sig: r.get(8)?,
-                    contract: r.get(9)?,
-                    inbound_count: r.get(10)?,
-                })
-            },
-        )
+            Ok(RawNode {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                qualified_name: r.get(2)?,
+                file_path: r.get(3)?,
+                start_line: r.get(4)?,
+                end_line: r.get(5)?,
+                start_byte: r.get::<_, i64>(6)?.max(0) as usize,
+                end_byte: r.get::<_, i64>(7)?.max(0) as usize,
+                sig: r.get(8)?,
+                contract: r.get(9)?,
+                inbound_count: r.get(10)?,
+            })
+        })
         .optional()?)
 }
 
 fn read_byte_slice(repo_root: &Path, rel_path: &str, start: usize, end: usize) -> Option<String> {
-    let bytes = fs::read(repo_root.join(rel_path)).ok()?;
+    use std::path::{Component, Path};
+
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let canonical_root = repo_root.canonicalize().ok()?;
+    let full_path = canonical_root.join(rel);
+    let canonical_full_path = full_path.canonicalize().ok()?;
+    canonical_full_path.strip_prefix(&canonical_root).ok()?;
+    let bytes = fs::read(canonical_full_path).ok()?;
     let end = end.min(bytes.len());
     if start >= end {
         return None;
@@ -447,7 +471,12 @@ mod tests {
         let bundle = slice_context(&conn, Path::new("."), "mod.py::target", 5, 1, false).unwrap();
 
         assert!(bundle.used_tokens <= bundle.budget_tokens);
-        assert!(bundle.nodes.iter().all(|node| node.tokens <= bundle.budget_tokens));
+        assert!(
+            bundle
+                .nodes
+                .iter()
+                .all(|node| node.tokens <= bundle.budget_tokens)
+        );
     }
 
     #[test]
@@ -493,18 +522,16 @@ mod tests {
         )
         .unwrap();
 
-        let bundle = slice_context(
-            &conn,
-            Path::new("."),
-            "src/mod.py::target",
-            100,
-            1,
-            true,
-        )
-        .unwrap();
+        let bundle =
+            slice_context(&conn, Path::new("."), "src/mod.py::target", 100, 1, true).unwrap();
 
         assert!(bundle.used_tokens <= 100);
-        assert!(bundle.nodes.iter().all(|node| node.file_path != "package.json"));
+        assert!(
+            bundle
+                .nodes
+                .iter()
+                .all(|node| node.file_path != "package.json")
+        );
         assert!(bundle.nodes.iter().all(|node| node.tokens <= 100));
     }
 }

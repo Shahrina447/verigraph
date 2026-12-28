@@ -63,13 +63,29 @@ fn walk_node(
                 let name = node_text(name_node, source);
                 let qname = format!("{}::{name}", qname_stack.join("::"));
                 let id = format!("{file_path}::{name}");
-                parsed.push_node(node_row(&id, kinds::NODE_CLASS, &name, &qname, node, source));
+                parsed.push_node(node_row(
+                    &id,
+                    kinds::NODE_CLASS,
+                    &name,
+                    &qname,
+                    node,
+                    source,
+                ));
 
                 scope_stack.push(id);
                 qname_stack.push(name.clone());
                 class_stack.push(Some(name));
 
-                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
+                recurse(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    known_types,
+                )?;
 
                 class_stack.pop();
                 qname_stack.pop();
@@ -102,7 +118,16 @@ fn walk_node(
             qname_stack.push(type_name.clone());
             class_stack.push(Some(type_name));
 
-            recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
+            recurse(
+                parsed,
+                node,
+                source,
+                file_path,
+                scope_stack,
+                qname_stack,
+                class_stack,
+                known_types,
+            )?;
 
             class_stack.pop();
             qname_stack.pop();
@@ -127,7 +152,16 @@ fn walk_node(
                 qname_stack.push(name);
                 class_stack.push(None);
 
-                recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
+                recurse(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    known_types,
+                )?;
 
                 class_stack.pop();
                 qname_stack.pop();
@@ -140,10 +174,7 @@ fn walk_node(
         "use_declaration" => {
             let line = node.start_position().row as i64 + 1;
             let raw = node_text(node, source);
-            let path_str = raw
-                .trim_start_matches("use")
-                .trim_end_matches(';')
-                .trim();
+            let path_str = raw.trim_start_matches("use").trim_end_matches(';').trim();
             if let Some((module, sym)) = path_str.rsplit_once("::") {
                 let sym = sym.trim_matches(|c| c == '{' || c == '}').trim();
                 for s in sym.split(',') {
@@ -182,27 +213,37 @@ fn walk_node(
                 let raw = node_text(func_node, source);
                 let line = node.start_position().row as i64 + 1;
                 if let Some(src_id) = scope_stack.last()
-                    && !raw.contains('!') {
-                        let enclosing = class_stack
-                            .iter()
-                            .rev()
-                            .find_map(|c| c.as_deref())
-                            .map(str::to_string);
-                        parsed.push_ref(RefRow {
-                            src_id: src_id.clone(),
-                            raw_symbol: raw,
-                            kind: kinds::REF_CALLS,
-                            line,
-                            enclosing_class: enclosing,
-                        });
-                    }
+                    && !raw.contains('!')
+                {
+                    let enclosing = class_stack
+                        .iter()
+                        .rev()
+                        .find_map(|c| c.as_deref())
+                        .map(str::to_string);
+                    parsed.push_ref(RefRow {
+                        src_id: src_id.clone(),
+                        raw_symbol: raw,
+                        kind: kinds::REF_CALLS,
+                        line,
+                        enclosing_class: enclosing,
+                    });
+                }
             }
         }
 
         _ => {}
     }
 
-    recurse(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, known_types)
+    recurse(
+        parsed,
+        node,
+        source,
+        file_path,
+        scope_stack,
+        qname_stack,
+        class_stack,
+        known_types,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,7 +259,16 @@ fn recurse(
 ) -> Result<()> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, known_types)?;
+        walk_node(
+            parsed,
+            child,
+            source,
+            file_path,
+            scope_stack,
+            qname_stack,
+            class_stack,
+            known_types,
+        )?;
     }
     Ok(())
 }
@@ -265,9 +315,10 @@ fn rust_type_name(type_text: &str) -> String {
 fn declared_type_ids(root: Node, source: &[u8], file_path: &str) -> HashSet<String> {
     fn visit(node: Node, source: &[u8], file_path: &str, ids: &mut HashSet<String>) {
         if matches!(node.kind(), "struct_item" | "enum_item" | "trait_item")
-            && let Some(name_node) = node.child_by_field_name("name") {
-                ids.insert(format!("{file_path}::{}", node_text(name_node, source)));
-            }
+            && let Some(name_node) = node.child_by_field_name("name")
+        {
+            ids.insert(format!("{file_path}::{}", node_text(name_node, source)));
+        }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             visit(child, source, file_path, ids);

@@ -7,7 +7,7 @@ use lang::{LANGUAGE_PYTHON, kinds};
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
-use crate::binding::{self, Bindings, BindingStack};
+use crate::binding::{self, BindingStack, Bindings};
 
 pub fn parse_python_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
     let mut parser = Parser::new();
@@ -24,8 +24,7 @@ pub fn parse_python_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
     // qname_stack  — dotted names: "src.mod", "src.mod.Class", "… .method"
     // class_stack   — innermost enclosing class name for self.*/cls.* calls
     let mut scope_stack: Vec<String> = vec![format!("file::{file_path}")];
-    let mut qname_stack: Vec<String> =
-        vec![file_path.trim_end_matches(".py").replace('/', ".")];
+    let mut qname_stack: Vec<String> = vec![file_path.trim_end_matches(".py").replace('/', ".")];
     let mut class_stack: Vec<Option<String>> = vec![];
     let mut bindings_stack: BindingStack = vec![HashMap::new()];
 
@@ -63,7 +62,12 @@ fn walk_node(
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
                 parsed.push_node(node_row(
-                    &id, kinds::NODE_CLASS, &name, &qname, node, source,
+                    &id,
+                    kinds::NODE_CLASS,
+                    &name,
+                    &qname,
+                    node,
+                    source,
                 ));
 
                 // INHERITS: base classes come from the `superclasses` field.
@@ -86,7 +90,16 @@ fn walk_node(
                 }
                 bindings_stack.push(class_bindings);
 
-                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_children(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -109,21 +122,35 @@ fn walk_node(
                 .trim()
                 .to_string();
             if !decorator_text.is_empty()
-                && let Some(src_id) = scope_stack.last() {
-                    parsed.push_ref(RefRow {
-                        src_id: src_id.clone(),
-                        raw_symbol: decorator_text,
-                        kind: kinds::REF_CALLS,
-                        line: node.start_position().row as i64 + 1,
-                        enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
-                    });
-                }
+                && let Some(src_id) = scope_stack.last()
+            {
+                parsed.push_ref(RefRow {
+                    src_id: src_id.clone(),
+                    raw_symbol: decorator_text,
+                    kind: kinds::REF_CALLS,
+                    line: node.start_position().row as i64 + 1,
+                    enclosing_class: class_stack
+                        .iter()
+                        .rev()
+                        .find_map(|c| c.as_deref())
+                        .map(str::to_string),
+                });
+            }
             return Ok(());
         }
 
         "decorated_definition" | "function_definition" | "async_function_definition" => {
             if kind == "decorated_definition" {
-                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_children(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
                 return Ok(());
             }
             if let Some(name_node) = node.child_by_field_name("name") {
@@ -156,7 +183,16 @@ fn walk_node(
                 }
                 bindings_stack.push(fn_bindings);
 
-                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_children(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -247,7 +283,10 @@ fn walk_node(
                 let type_text = node_text(type_node, source);
                 let bare_type = extract_bare_type(&type_text);
                 if !bare_type.is_empty()
-                    && bare_type.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && bare_type
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
                 {
                     if let Some(left_node) = left {
                         let var_name = match left_node.kind() {
@@ -282,7 +321,8 @@ fn walk_node(
         // Call sites → unresolved refs for the resolver.
         "call" => {
             if let Some(func_node) = node.child_by_field_name("function") {
-                let raw_symbol = binding::rewrite_receiver(node_text(func_node, source), bindings_stack);
+                let raw_symbol =
+                    binding::rewrite_receiver(node_text(func_node, source), bindings_stack);
                 let line = node.start_position().row as i64 + 1;
                 if let Some(src_id) = scope_stack.last() {
                     let enclosing_class = class_stack
@@ -304,7 +344,16 @@ fn walk_node(
         _ => {}
     }
 
-    walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)
+    walk_children(
+        parsed,
+        node,
+        source,
+        file_path,
+        scope_stack,
+        qname_stack,
+        class_stack,
+        bindings_stack,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,7 +369,16 @@ fn walk_children(
 ) -> Result<()> {
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+            walk_node(
+                parsed,
+                child,
+                source,
+                file_path,
+                scope_stack,
+                qname_stack,
+                class_stack,
+                bindings_stack,
+            )?;
         }
     }
     Ok(())
@@ -332,7 +390,9 @@ fn walk_children(
 /// can resolve `self.field.method()` calls.
 fn collect_class_field_annotations(body: Node, source: &[u8], bindings: &mut Bindings) {
     for i in 0..body.named_child_count() {
-        let Some(stmt) = body.named_child(i as u32) else { continue };
+        let Some(stmt) = body.named_child(i as u32) else {
+            continue;
+        };
         match stmt.kind() {
             // Class-level: `field: Type` or `field: Type = default`
             // In tree-sitter-python, annotated assignments use the `assignment`
@@ -357,8 +417,12 @@ fn collect_class_field_annotations(body: Node, source: &[u8], bindings: &mut Bin
             "decorated_definition" => {
                 // Find the inner def
                 for j in 0..stmt.named_child_count() {
-                    let Some(inner) = stmt.named_child(j as u32) else { continue };
-                    if inner.kind() == "function_definition" || inner.kind() == "async_function_definition" {
+                    let Some(inner) = stmt.named_child(j as u32) else {
+                        continue;
+                    };
+                    if inner.kind() == "function_definition"
+                        || inner.kind() == "async_function_definition"
+                    {
                         if let Some(fn_body) = inner.child_by_field_name("body") {
                             scan_method_body_for_annotations(fn_body, source, bindings);
                         }
@@ -373,7 +437,9 @@ fn collect_class_field_annotations(body: Node, source: &[u8], bindings: &mut Bin
 /// Scan a method body (one level deep) for `self.field: Type` assignments.
 fn scan_method_body_for_annotations(body: Node, source: &[u8], bindings: &mut Bindings) {
     for i in 0..body.named_child_count() {
-        let Some(stmt) = body.named_child(i as u32) else { continue };
+        let Some(stmt) = body.named_child(i as u32) else {
+            continue;
+        };
         // Annotated assignments land as `assignment` inside `expression_statement`.
         let target = if stmt.kind() == "expression_statement" {
             stmt.named_child(0)
@@ -393,11 +459,20 @@ fn scan_method_body_for_annotations(body: Node, source: &[u8], bindings: &mut Bi
 /// Record a binding from one `assignment` node that has a `type` field
 /// (tree-sitter-python's annotated assignment form: `x: Type` or `x: Type = val`).
 fn record_annotated_assignment(node: Node, source: &[u8], bindings: &mut Bindings) {
-    let Some(type_node) = node.child_by_field_name("type") else { return };
-    let Some(left) = node.child_by_field_name("left") else { return };
+    let Some(type_node) = node.child_by_field_name("type") else {
+        return;
+    };
+    let Some(left) = node.child_by_field_name("left") else {
+        return;
+    };
     let type_text = node_text(type_node, source);
     let bare_type = extract_bare_type(&type_text);
-    if bare_type.is_empty() || !bare_type.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+    if bare_type.is_empty()
+        || !bare_type
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
         return;
     }
     let var_name = match left.kind() {
@@ -425,13 +500,17 @@ fn record_annotated_assignment(node: Node, source: &[u8], bindings: &mut Binding
 /// (likely-class) identifier, using `extract_bare_type` to unwrap generics.
 fn extract_param_type_bindings(params_node: Node, source: &[u8], bindings: &mut Bindings) {
     for i in 0..params_node.named_child_count() {
-        let Some(param) = params_node.named_child(i as u32) else { continue };
+        let Some(param) = params_node.named_child(i as u32) else {
+            continue;
+        };
         // typed_parameter: (identifier) type: (type)
         // typed_default_parameter: (identifier) type: (type) value: ...
         if param.kind() != "typed_parameter" && param.kind() != "typed_default_parameter" {
             continue;
         }
-        let Some(type_node) = param.child_by_field_name("type") else { continue };
+        let Some(type_node) = param.child_by_field_name("type") else {
+            continue;
+        };
         // The identifier is the first named child that is itself an identifier.
         let Some(name_node) = (0..param.named_child_count())
             .filter_map(|j| param.named_child(j as u32))
@@ -467,7 +546,9 @@ fn extract_bare_type(type_text: &str) -> String {
         return t.split('.').last().unwrap_or(t).to_string();
     }
     // Extract the content inside the outermost brackets.
-    let Some(open) = t.find('[') else { return String::new() };
+    let Some(open) = t.find('[') else {
+        return String::new();
+    };
     let inner = t[open + 1..].trim_end_matches(']').trim();
 
     // Split by comma to get individual type args.
@@ -564,13 +645,14 @@ fn extract_docstring(node: Node, source: &[u8]) -> String {
     };
     if first_stmt.kind() == "expression_statement"
         && let Some(expr) = first_stmt.named_child(0)
-            && expr.kind() == "string" {
-                return node_text(expr, source)
-                    .trim_start_matches(['r', 'b', 'f', 'u'])
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .trim()
-                    .to_string();
-            }
+        && expr.kind() == "string"
+    {
+        return node_text(expr, source)
+            .trim_start_matches(['r', 'b', 'f', 'u'])
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+    }
     String::new()
 }
 

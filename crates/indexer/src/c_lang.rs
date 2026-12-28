@@ -26,7 +26,13 @@ pub fn parse_c_file(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
     parsed.has_parse_error = tree.root_node().has_error();
 
     let mut scope_stack: Vec<String> = vec![format!("file::{file_path}")];
-    walk_node(&mut parsed, tree.root_node(), source, file_path, &mut scope_stack)?;
+    walk_node(
+        &mut parsed,
+        tree.root_node(),
+        source,
+        file_path,
+        &mut scope_stack,
+    )?;
     Ok(parsed)
 }
 
@@ -127,23 +133,29 @@ fn walk_node(
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "initializer_pair"
-                    && let Some(val) = child.child_by_field_name("value") {
-                        let sym = node_text(val, source);
-                        let bare = sym
-                            .trim_start_matches("(void *)")
-                            .trim_start_matches("(void*)")
-                            .trim();
-                        if !bare.is_empty() && bare.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                            && let Some(src_id) = scope_stack.last() {
-                                parsed.push_ref(RefRow {
-                                    src_id: src_id.clone(),
-                                    raw_symbol: bare.to_string(),
-                                    kind: kinds::REF_CALLS,
-                                    line: child.start_position().row as i64 + 1,
-                                    enclosing_class: None,
-                                });
-                            }
+                    && let Some(val) = child.child_by_field_name("value")
+                {
+                    let sym = node_text(val, source);
+                    let bare = sym
+                        .trim_start_matches("(void *)")
+                        .trim_start_matches("(void*)")
+                        .trim();
+                    if !bare.is_empty()
+                        && bare
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && let Some(src_id) = scope_stack.last()
+                    {
+                        parsed.push_ref(RefRow {
+                            src_id: src_id.clone(),
+                            raw_symbol: bare.to_string(),
+                            kind: kinds::REF_CALLS,
+                            line: child.start_position().row as i64 + 1,
+                            enclosing_class: None,
+                        });
                     }
+                }
             }
             return walk_children(parsed, node, source, file_path, scope_stack);
         }

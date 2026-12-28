@@ -4,9 +4,7 @@
 
 use anyhow::Result;
 use graphdb::rows::{ImportRow, NodeRow, ParsedFile, RefRow};
-use lang::{
-    LANGUAGE_JAVASCRIPT, LANGUAGE_JSX, LANGUAGE_TYPESCRIPT, LANGUAGE_TSX, kinds,
-};
+use lang::{LANGUAGE_JAVASCRIPT, LANGUAGE_JSX, LANGUAGE_TSX, LANGUAGE_TYPESCRIPT, kinds};
 use std::collections::HashMap;
 use tree_sitter::{Language, Node, Parser};
 
@@ -18,14 +16,18 @@ use crate::binding::{self, BindingStack};
 pub fn parse_module_file(file_path: &str, source: &[u8], ext: &str) -> Result<ParsedFile> {
     let (language, grammar): (&'static str, Language) = match ext {
         "tsx" | "jsx" => {
-            let label = if ext == "tsx" { LANGUAGE_TSX } else { LANGUAGE_JSX };
+            let label = if ext == "tsx" {
+                LANGUAGE_TSX
+            } else {
+                LANGUAGE_JSX
+            };
             (label, tree_sitter_typescript::LANGUAGE_TSX.into())
         }
-        "js" | "mjs" | "cjs" => (
-            LANGUAGE_JAVASCRIPT,
-            tree_sitter_javascript::LANGUAGE.into(),
+        "js" | "mjs" | "cjs" => (LANGUAGE_JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()),
+        _ => (
+            LANGUAGE_TYPESCRIPT,
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         ),
-        _ => (LANGUAGE_TYPESCRIPT, tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
     };
 
     let mut parser = Parser::new();
@@ -83,7 +85,14 @@ fn walk_node(
                 let name = node_text(name_node, source);
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
-                parsed.push_node(node_row(&id, kinds::NODE_CLASS, &name, &qname, node, source));
+                parsed.push_node(node_row(
+                    &id,
+                    kinds::NODE_CLASS,
+                    &name,
+                    &qname,
+                    node,
+                    source,
+                ));
                 extract_class_heritage(parsed, file_path, &id, node, source);
 
                 scope_stack.push(id);
@@ -91,7 +100,16 @@ fn walk_node(
                 class_stack.push(Some(name));
                 bindings_stack.push(HashMap::new());
 
-                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_children(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -107,28 +125,45 @@ fn walk_node(
             let name_node = node.child_by_field_name("name");
             let value_node = node.child_by_field_name("value");
             if let (Some(nn), Some(vn)) = (name_node, value_node)
-                && matches!(vn.kind(), "arrow_function" | "function_expression") {
-                    let method_name = node_text(nn, source);
-                    let parent_scope = scope_stack.last().cloned().unwrap_or_default();
-                    if !parent_scope.starts_with("file::") {
-                        // We are inside a class body
-                        let method_id    = format!("{parent_scope}.{method_name}");
-                        let parent_qname = qname_stack.last().cloned().unwrap_or_default();
-                        let method_qname = format!("{parent_qname}.{method_name}");
-                        parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, node, source));
+                && matches!(vn.kind(), "arrow_function" | "function_expression")
+            {
+                let method_name = node_text(nn, source);
+                let parent_scope = scope_stack.last().cloned().unwrap_or_default();
+                if !parent_scope.starts_with("file::") {
+                    // We are inside a class body
+                    let method_id = format!("{parent_scope}.{method_name}");
+                    let parent_qname = qname_stack.last().cloned().unwrap_or_default();
+                    let method_qname = format!("{parent_qname}.{method_name}");
+                    parsed.push_node(node_row(
+                        &method_id,
+                        kinds::NODE_FUNC,
+                        &method_name,
+                        &method_qname,
+                        node,
+                        source,
+                    ));
 
-                        scope_stack.push(method_id);
-                        qname_stack.push(method_name);
-                        class_stack.push(None);
-                        bindings_stack.push(HashMap::new());
-                        walk_children(parsed, vn, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
-                        bindings_stack.pop();
-                        class_stack.pop();
-                        qname_stack.pop();
-                        scope_stack.pop();
-                        return Ok(());
-                    }
+                    scope_stack.push(method_id);
+                    qname_stack.push(method_name);
+                    class_stack.push(None);
+                    bindings_stack.push(HashMap::new());
+                    walk_children(
+                        parsed,
+                        vn,
+                        source,
+                        file_path,
+                        scope_stack,
+                        qname_stack,
+                        class_stack,
+                        bindings_stack,
+                    )?;
+                    bindings_stack.pop();
+                    class_stack.pop();
+                    qname_stack.pop();
+                    scope_stack.pop();
+                    return Ok(());
                 }
+            }
         }
 
         "interface_declaration" => {
@@ -136,7 +171,14 @@ fn walk_node(
                 let name = node_text(name_node, source);
                 let qname = format!("{}.{}", qname_stack.join("."), name);
                 let id = format!("{file_path}::{name}");
-                parsed.push_node(node_row(&id, kinds::NODE_INTERFACE, &name, &qname, node, source));
+                parsed.push_node(node_row(
+                    &id,
+                    kinds::NODE_INTERFACE,
+                    &name,
+                    &qname,
+                    node,
+                    source,
+                ));
                 return Ok(());
             }
         }
@@ -169,7 +211,16 @@ fn walk_node(
                 class_stack.push(None);
                 bindings_stack.push(HashMap::new());
 
-                walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_children(
+                    parsed,
+                    node,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
 
                 bindings_stack.pop();
                 class_stack.pop();
@@ -186,7 +237,16 @@ fn walk_node(
                     continue;
                 };
                 if child.kind() != "variable_declarator" {
-                    walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                    walk_node(
+                        parsed,
+                        child,
+                        source,
+                        file_path,
+                        scope_stack,
+                        qname_stack,
+                        class_stack,
+                        bindings_stack,
+                    )?;
                     continue;
                 }
 
@@ -195,19 +255,22 @@ fn walk_node(
 
                 if let (Some(name_node), Some(value_node)) = (name_node, value_node) {
                     // Receiver inference: const svc = new UserService()
-                    if name_node.kind() == "identifier" && value_node.kind() == "new_expression"
-                        && let Some(ctor_node) = value_node.child_by_field_name("constructor") {
-                            let ctor = node_text(ctor_node, source);
-                            let base_ctor = ctor.split('<').next().unwrap_or(&ctor).trim().to_string();
-                            if !base_ctor.is_empty()
-                                && let Some(scope) = bindings_stack.last_mut() {
-                                    binding::record_constructor(
-                                        scope,
-                                        &node_text(name_node, source),
-                                        &base_ctor,
-                                    );
-                                }
+                    if name_node.kind() == "identifier"
+                        && value_node.kind() == "new_expression"
+                        && let Some(ctor_node) = value_node.child_by_field_name("constructor")
+                    {
+                        let ctor = node_text(ctor_node, source);
+                        let base_ctor = ctor.split('<').next().unwrap_or(&ctor).trim().to_string();
+                        if !base_ctor.is_empty()
+                            && let Some(scope) = bindings_stack.last_mut()
+                        {
+                            binding::record_constructor(
+                                scope,
+                                &node_text(name_node, source),
+                                &base_ctor,
+                            );
                         }
+                    }
 
                     if matches!(value_node.kind(), "arrow_function" | "function_expression")
                         && name_node.kind() == "identifier"
@@ -221,14 +284,30 @@ fn walk_node(
                         } else {
                             format!("{parent_scope}.{name}")
                         };
-                        parsed.push_node(node_row(&id, kinds::NODE_FUNC, &name, &qname, node, source));
+                        parsed.push_node(node_row(
+                            &id,
+                            kinds::NODE_FUNC,
+                            &name,
+                            &qname,
+                            node,
+                            source,
+                        ));
 
                         scope_stack.push(id);
                         qname_stack.push(name);
                         class_stack.push(None);
                         bindings_stack.push(HashMap::new());
 
-                        walk_children(parsed, value_node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                        walk_children(
+                            parsed,
+                            value_node,
+                            source,
+                            file_path,
+                            scope_stack,
+                            qname_stack,
+                            class_stack,
+                            bindings_stack,
+                        )?;
 
                         bindings_stack.pop();
                         class_stack.pop();
@@ -241,10 +320,17 @@ fn walk_node(
                     // Each method/arrow pair becomes Debug.setupInterval (kind=func).
                     if value_node.kind() == "object" && name_node.kind() == "identifier" {
                         let obj_name = node_text(name_node, source);
-                        let obj_id   = format!("{file_path}::{obj_name}");
+                        let obj_id = format!("{file_path}::{obj_name}");
                         let obj_qname = format!("{}.{obj_name}", qname_stack.join("."));
                         // Emit the object itself as a class-like node so it appears in search
-                        parsed.push_node(node_row(&obj_id, kinds::NODE_CLASS, &obj_name, &obj_qname, node, source));
+                        parsed.push_node(node_row(
+                            &obj_id,
+                            kinds::NODE_CLASS,
+                            &obj_name,
+                            &obj_qname,
+                            node,
+                            source,
+                        ));
 
                         scope_stack.push(obj_id.clone());
                         qname_stack.push(obj_name.clone());
@@ -260,13 +346,29 @@ fn walk_node(
                                         let method_name = node_text(key_node, source);
                                         let method_qname = format!("{obj_qname}.{method_name}");
                                         let method_id = format!("{obj_id}.{method_name}");
-                                        parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, obj_child, source));
+                                        parsed.push_node(node_row(
+                                            &method_id,
+                                            kinds::NODE_FUNC,
+                                            &method_name,
+                                            &method_qname,
+                                            obj_child,
+                                            source,
+                                        ));
 
                                         scope_stack.push(method_id);
                                         qname_stack.push(method_name);
                                         class_stack.push(None);
                                         bindings_stack.push(HashMap::new());
-                                        walk_children(parsed, obj_child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                                        walk_children(
+                                            parsed,
+                                            obj_child,
+                                            source,
+                                            file_path,
+                                            scope_stack,
+                                            qname_stack,
+                                            class_stack,
+                                            bindings_stack,
+                                        )?;
                                         bindings_stack.pop();
                                         class_stack.pop();
                                         qname_stack.pop();
@@ -275,28 +377,57 @@ fn walk_node(
                                 }
                                 "pair" => {
                                     // `key: () => {}` or `key: function() {}`
-                                    let key_node   = obj_child.child_by_field_name("key");
-                                    let val_node   = obj_child.child_by_field_name("value");
+                                    let key_node = obj_child.child_by_field_name("key");
+                                    let val_node = obj_child.child_by_field_name("value");
                                     if let (Some(kn), Some(vn)) = (key_node, val_node)
-                                        && matches!(vn.kind(), "arrow_function" | "function_expression") {
-                                            let method_name = node_text(kn, source);
-                                            let method_qname = format!("{obj_qname}.{method_name}");
-                                            let method_id = format!("{obj_id}.{method_name}");
-                                            parsed.push_node(node_row(&method_id, kinds::NODE_FUNC, &method_name, &method_qname, obj_child, source));
+                                        && matches!(
+                                            vn.kind(),
+                                            "arrow_function" | "function_expression"
+                                        )
+                                    {
+                                        let method_name = node_text(kn, source);
+                                        let method_qname = format!("{obj_qname}.{method_name}");
+                                        let method_id = format!("{obj_id}.{method_name}");
+                                        parsed.push_node(node_row(
+                                            &method_id,
+                                            kinds::NODE_FUNC,
+                                            &method_name,
+                                            &method_qname,
+                                            obj_child,
+                                            source,
+                                        ));
 
-                                            scope_stack.push(method_id);
-                                            qname_stack.push(method_name);
-                                            class_stack.push(None);
-                                            bindings_stack.push(HashMap::new());
-                                            walk_children(parsed, vn, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
-                                            bindings_stack.pop();
-                                            class_stack.pop();
-                                            qname_stack.pop();
-                                            scope_stack.pop();
-                                        }
+                                        scope_stack.push(method_id);
+                                        qname_stack.push(method_name);
+                                        class_stack.push(None);
+                                        bindings_stack.push(HashMap::new());
+                                        walk_children(
+                                            parsed,
+                                            vn,
+                                            source,
+                                            file_path,
+                                            scope_stack,
+                                            qname_stack,
+                                            class_stack,
+                                            bindings_stack,
+                                        )?;
+                                        bindings_stack.pop();
+                                        class_stack.pop();
+                                        qname_stack.pop();
+                                        scope_stack.pop();
+                                    }
                                 }
                                 _ => {
-                                    walk_node(parsed, obj_child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                                    walk_node(
+                                        parsed,
+                                        obj_child,
+                                        source,
+                                        file_path,
+                                        scope_stack,
+                                        qname_stack,
+                                        class_stack,
+                                        bindings_stack,
+                                    )?;
                                 }
                             }
                         }
@@ -313,20 +444,38 @@ fn walk_node(
                 // `export const PRECISION = 1e-10` → emit as field: node
                 // so IMPORTS edges to `file::foo.ts::field:PRECISION` resolve.
                 if name_node.map(|n| n.kind() == "identifier").unwrap_or(false)
-                    && let Some(nn) = name_node {
-                        // Only emit if at module scope (not inside a function)
-                        let at_module_scope = scope_stack.last()
-                            .map(|s| s.starts_with("file::"))
-                            .unwrap_or(false);
-                        if at_module_scope {
-                            let name = node_text(nn, source);
-                            let qname = format!("{}.{}", qname_stack.join("."), name);
-                            let id = format!("{file_path}::{name}");
-                            parsed.push_node(node_row(&id, kinds::NODE_FIELD, &name, &qname, child, source));
-                        }
+                    && let Some(nn) = name_node
+                {
+                    // Only emit if at module scope (not inside a function)
+                    let at_module_scope = scope_stack
+                        .last()
+                        .map(|s| s.starts_with("file::"))
+                        .unwrap_or(false);
+                    if at_module_scope {
+                        let name = node_text(nn, source);
+                        let qname = format!("{}.{}", qname_stack.join("."), name);
+                        let id = format!("{file_path}::{name}");
+                        parsed.push_node(node_row(
+                            &id,
+                            kinds::NODE_FIELD,
+                            &name,
+                            &qname,
+                            child,
+                            source,
+                        ));
                     }
+                }
 
-                walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+                walk_node(
+                    parsed,
+                    child,
+                    source,
+                    file_path,
+                    scope_stack,
+                    qname_stack,
+                    class_stack,
+                    bindings_stack,
+                )?;
             }
             return Ok(());
         }
@@ -343,7 +492,6 @@ fn walk_node(
             }
         }
 
-
         // JSX element usage: <Component /> or <Component> → CALL_REFERENCE on
         // the component name. The opening tag and self-closing tag both fire;
         // closing tags are not emitted to avoid duplicates.
@@ -359,7 +507,11 @@ fn walk_node(
                             raw_symbol: format!("{}{name}", lang::JSX_COMPONENT_REF_PREFIX),
                             kind: kinds::REF_CALLS,
                             line,
-                            enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
+                            enclosing_class: class_stack
+                                .iter()
+                                .rev()
+                                .find_map(|c| c.as_deref())
+                                .map(str::to_string),
                         });
                     }
                 }
@@ -378,34 +530,70 @@ fn walk_node(
                 let name = node_text(node, source);
                 // Skip keywords and very short names (loop vars, `_`, etc.)
                 // and receiver-inference names (already in bindings).
-                if name.len() > 2 && !matches!(name.as_str(), "null" | "true" | "false" | "this" | "undefined")
-                    && let Some(src_id) = scope_stack.last() {
-                        parsed.push_ref(RefRow {
-                            src_id: src_id.clone(),
-                            raw_symbol: name,
-                            kind: kinds::REF_CALLS,
-                            line: node.start_position().row as i64 + 1,
-                            enclosing_class: class_stack.iter().rev().find_map(|c| c.as_deref()).map(str::to_string),
-                        });
-                    }
+                if name.len() > 2
+                    && !matches!(
+                        name.as_str(),
+                        "null" | "true" | "false" | "this" | "undefined"
+                    )
+                    && let Some(src_id) = scope_stack.last()
+                {
+                    parsed.push_ref(RefRow {
+                        src_id: src_id.clone(),
+                        raw_symbol: name,
+                        kind: kinds::REF_CALLS,
+                        line: node.start_position().row as i64 + 1,
+                        enclosing_class: class_stack
+                            .iter()
+                            .rev()
+                            .find_map(|c| c.as_deref())
+                            .map(str::to_string),
+                    });
+                }
             }
         }
 
         "call_expression" => {
             if let Some(func_node) = node.child_by_field_name("function") {
-                record_call_ref(parsed, file_path, node, func_node, source, scope_stack, class_stack, bindings_stack);
+                record_call_ref(
+                    parsed,
+                    file_path,
+                    node,
+                    func_node,
+                    source,
+                    scope_stack,
+                    class_stack,
+                    bindings_stack,
+                );
             }
         }
         "new_expression" => {
             if let Some(ctor_node) = node.child_by_field_name("constructor") {
-                record_call_ref(parsed, file_path, node, ctor_node, source, scope_stack, class_stack, bindings_stack);
+                record_call_ref(
+                    parsed,
+                    file_path,
+                    node,
+                    ctor_node,
+                    source,
+                    scope_stack,
+                    class_stack,
+                    bindings_stack,
+                );
             }
         }
 
         _ => {}
     }
 
-    walk_children(parsed, node, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)
+    walk_children(
+        parsed,
+        node,
+        source,
+        file_path,
+        scope_stack,
+        qname_stack,
+        class_stack,
+        bindings_stack,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,7 +609,16 @@ fn walk_children(
 ) -> Result<()> {
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            walk_node(parsed, child, source, file_path, scope_stack, qname_stack, class_stack, bindings_stack)?;
+            walk_node(
+                parsed,
+                child,
+                source,
+                file_path,
+                scope_stack,
+                qname_stack,
+                class_stack,
+                bindings_stack,
+            )?;
         }
     }
     Ok(())
@@ -459,12 +656,7 @@ fn record_call_ref(
     }
 }
 
-fn extract_import_statement(
-    parsed: &mut ParsedFile,
-    file_path: &str,
-    node: Node,
-    source: &[u8],
-) {
+fn extract_import_statement(parsed: &mut ParsedFile, file_path: &str, node: Node, source: &[u8]) {
     let Some(source_node) = node.child_by_field_name("source") else {
         return;
     };
