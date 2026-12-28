@@ -66,7 +66,7 @@ enum Commands {
         #[arg(long)]
         watch: bool,
     },
-    /// Verify a Python file for syntax errors and broken callers against the graph
+    /// Verify an edited Python, JavaScript, or TypeScript file against the graph
     Verify {
         /// Relative file path inside the repo (e.g. src/requests/adapters.py)
         file: String,
@@ -144,72 +144,180 @@ enum Commands {
         #[arg(long)]
         write: Option<String>,
     },
+    /// List repositories registered in the local Verigraph registry
+    Projects,
 }
 
-fn user_cache_dir() -> Result<PathBuf> {
+fn user_data_dir() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("VERIGRAPH_DATA_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+
     #[cfg(target_os = "windows")]
     {
         if let Some(path) = std::env::var_os("LOCALAPPDATA") {
-            return Ok(PathBuf::from(path));
+            return Ok(PathBuf::from(path).join("verigraph").join("data"));
         }
         if let Some(home) = std::env::var_os("USERPROFILE") {
-            return Ok(PathBuf::from(home).join("AppData").join("Local"));
+            return Ok(PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("verigraph")
+                .join("data"));
         }
-        anyhow::bail!("cannot find the Windows user cache directory (LOCALAPPDATA is unset)");
+        anyhow::bail!("cannot find the Windows application data directory (LOCALAPPDATA is unset)");
     }
 
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            return Ok(PathBuf::from(home).join("Library").join("Caches"));
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("verigraph"));
         }
-        anyhow::bail!("cannot find the macOS user cache directory (HOME is unset)");
+        anyhow::bail!("cannot find the macOS application data directory (HOME is unset)");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
             let path = PathBuf::from(path);
             if path.is_absolute() {
-                return Ok(path);
+                return Ok(path.join("verigraph"));
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return Ok(PathBuf::from(home).join(".cache"));
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("verigraph"));
         }
-        anyhow::bail!("cannot find the user cache directory (HOME is unset)");
+        anyhow::bail!("cannot find the Linux application data directory (HOME is unset)");
     }
 
     #[cfg(not(any(unix, windows)))]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            return Ok(PathBuf::from(home).join(".cache"));
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("verigraph"));
         }
-        anyhow::bail!("cannot find the user cache directory for this platform");
+        anyhow::bail!("cannot find the application data directory for this platform");
     }
 }
 
-fn default_db_path(repo: &Path) -> Result<PathBuf> {
-    let canonical_repo = fs::canonicalize(repo)?;
-    // Stable, dependency-free path identity. The per-repository hash keeps
-    // same-named checkouts separate and avoids putting DB files in source trees.
+fn repository_id(canonical_repo: &Path) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in canonical_repo.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    Ok(user_cache_dir()?
-        .join("verigraph")
+    hash
+}
+
+fn registry_db_path() -> Result<PathBuf> {
+    Ok(user_data_dir()?.join("registry.db"))
+}
+
+fn default_db_path(repo: &Path) -> Result<PathBuf> {
+    let canonical_repo = fs::canonicalize(repo)?;
+    let hash = repository_id(&canonical_repo);
+    Ok(user_data_dir()?
         .join("repos")
         .join(format!("repo-{hash:016x}.db")))
 }
 
 fn resolve_db_path(repo: &Path, db: Option<PathBuf>) -> Result<PathBuf> {
-    match db {
+    let canonical_repo = fs::canonicalize(repo)?;
+    let db = match db {
         Some(path) if path.is_absolute() => Ok(path),
         Some(path) => Ok(std::env::current_dir()?.join(path)),
-        None => default_db_path(repo),
+        None => default_db_path(&canonical_repo),
+    }?;
+    register_project(&canonical_repo, &db)?;
+    Ok(db)
+}
+
+fn register_project(repo: &Path, db: &Path) -> Result<()> {
+    let registry_path = registry_db_path()?;
+    if let Some(parent) = registry_path.parent() {
+        fs::create_dir_all(parent)?;
     }
+    if let Some(parent) = db.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let conn = Connection::open(&registry_path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS projects (
+            repository_id TEXT PRIMARY KEY,
+            canonical_path TEXT NOT NULL UNIQUE,
+            display_name TEXT,
+            database_path TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            git_head_sha TEXT,
+            last_indexed_at INTEGER,
+            indexing_status TEXT NOT NULL DEFAULT 'registered',
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_projects_canonical_path
+            ON projects(canonical_path);",
+    )?;
+
+    let hash = repository_id(repo);
+    let repository_id = format!("{hash:016x}");
+    let canonical_path = repo.to_string_lossy().replace('\\', "/");
+    let database_path = db.to_string_lossy().replace('\\', "/");
+    let display_name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&canonical_path);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    conn.execute(
+        "INSERT INTO projects (
+            repository_id, canonical_path, display_name, database_path,
+            last_indexed_at, indexing_status, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, NULL, 'registered', ?5)
+        ON CONFLICT(repository_id) DO UPDATE SET
+            canonical_path = excluded.canonical_path,
+            display_name = excluded.display_name,
+            database_path = excluded.database_path,
+            updated_at = excluded.updated_at",
+        rusqlite::params![
+            repository_id,
+            canonical_path,
+            display_name,
+            database_path,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_project_status(repo: &Path, status: &str) -> Result<()> {
+    let registry_path = registry_db_path()?;
+    if !registry_path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(&registry_path)?;
+    let canonical_path = repo.to_string_lossy().replace('\\', "/");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    conn.execute(
+        "UPDATE projects
+         SET indexing_status = ?1, last_indexed_at = ?2, updated_at = ?2
+         WHERE canonical_path = ?3",
+        rusqlite::params![status, now, canonical_path],
+    )?;
+    Ok(())
 }
 
 fn create_db_parent(db: &Path) -> Result<()> {
@@ -282,6 +390,7 @@ fn handle_init(repo: PathBuf, db: Option<PathBuf>, write: Option<String>) -> Res
     let stats = indexer::index_repository(&conn, &repo_abs)?;
     resolver::resolve_edges_with_repo(&conn, Some(&repo_abs))?;
     slicer::schema::refresh_call_counts(&conn)?;
+    update_project_status(&repo_abs, "indexed")?;
     println!(
         "Done! Indexed: {} | Skipped: {} | Removed: {}",
         stats.indexed, stats.skipped, stats.removed
@@ -339,6 +448,43 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { repo, db, write } => handle_init(repo, db, write)?,
+        Commands::Projects => {
+            let registry_path = registry_db_path()?;
+            if !registry_path.exists() {
+                println!("No registered projects.");
+            } else {
+                let conn = Connection::open(&registry_path)?;
+                let mut stmt = conn.prepare(
+                    "SELECT repository_id, display_name, canonical_path, database_path,
+                            indexing_status, COALESCE(last_indexed_at, 0)
+                     FROM projects
+                     ORDER BY display_name, canonical_path",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?;
+                let mut count = 0;
+                for row in rows {
+                    let (id, name, repo, db, status, last_indexed) = row?;
+                    count += 1;
+                    println!("{name} ({id})");
+                    println!("  Repository: {repo}");
+                    println!("  Database: {db}");
+                    println!("  Status: {status}");
+                    println!("  Last indexed: {last_indexed}");
+                }
+                if count == 0 {
+                    println!("No registered projects.");
+                }
+            }
+        }
         Commands::Index { repo, db, scip } => {
             let db = resolve_db_path(&repo, db)?;
             create_db_parent(&db)?;
@@ -399,6 +545,8 @@ fn main() -> Result<()> {
                     s_stats.scip_resolved_inherits
                 );
             }
+            let repo = fs::canonicalize(&repo)?;
+            update_project_status(&repo, "indexed")?;
         }
         Commands::ExportBench { repo, db, out } => {
             let db = resolve_db_path(&repo, db)?;
@@ -614,7 +762,7 @@ mod mcp_config_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn database_commands_default_to_the_repository_cache_database() {
+    fn database_commands_default_to_the_repository_application_database() {
         let commands: &[&[&str]] = &[
             &["verigraph", "index", "."],
             &["verigraph", "export-bench"],
@@ -633,6 +781,9 @@ mod mcp_config_tests {
                 | super::Commands::Serve { db, .. }
                 | super::Commands::Verify { db, .. }
                 | super::Commands::Slice { db, .. } => db,
+                super::Commands::Projects => {
+                    unreachable!("projects has no database argument")
+                }
                 super::Commands::Init { .. } => {
                     unreachable!("not included in database defaults")
                 }
@@ -652,7 +803,7 @@ mod mcp_config_tests {
         let first = super::default_db_path(&repo).unwrap();
         let second = super::default_db_path(&repo).unwrap();
         assert_eq!(first, second);
-        assert!(first.starts_with(super::user_cache_dir().unwrap().join("verigraph")));
+        assert!(first.starts_with(super::user_data_dir().unwrap()));
         assert!(!first.starts_with(&repo));
     }
 

@@ -6,10 +6,10 @@ Verigraph is a local Rust code graph indexer and MCP server. It parses source fi
 
 - **Indexed source:** Python (`.py`); TypeScript (`.ts`, `.tsx`); JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`); Rust (`.rs`); and C (`.c`, `.h`). Parsing is tree-sitter based.
 - **Manifest data:** `Cargo.toml`, `pyproject.toml`, `package.json`, `Dockerfile`, and files named `requirements*.txt` are indexed as configuration assets.
-- **Storage:** SQLite, including FTS5 for symbol search. The active database is stored outside the checkout in the OS user cache, under `verigraph/repos/`. Linux uses `$XDG_CACHE_HOME` or `~/.cache`, macOS uses `~/Library/Caches`, and Windows uses `%LOCALAPPDATA%`. A stable hash of the canonical repository path keeps checkouts separate. Pass `--db PATH` to override the location.
+- **Storage:** SQLite, including FTS5 for symbol search. Application data contains a central `registry.db` plus one graph database per canonical repository under `repos/repo-<hash>.db`. Linux uses `$XDG_DATA_HOME/verigraph` or `~/.local/share/verigraph`, macOS uses `~/Library/Application Support/verigraph`, and Windows uses `%LOCALAPPDATA%\verigraph\data`. Cache directories are not used for the active database. Pass `--db PATH` to override the project database location.
 - **Serving:** an MCP server over stdio. There is no HTTP graph API in this repository.
 - **Web UI:** `ui/` contains a Next.js starter page and unconnected graph-viewer components. It is not currently a usable Verigraph UI. The components import `@xyflow/react`, which is absent from `ui/package.json` and its lockfile.
-- **Verification:** the verifier currently parses Python files only. It compares the edited file with the stored graph snapshot to report syntax issues, removed symbols, broken callers, and signature changes. It does not itself run tests or update the index.
+- **Verification:** the verifier parses Python, JavaScript, JSX, TypeScript, and TSX files. It compares an edited file with the stored graph snapshot to report syntax issues, removed or renamed symbols, call-arity changes, and broken local imports. It does not itself run tests or update the index.
 
 The implementation is static analysis, not a compiler or language server. Dynamic dispatch, reflection, generated code, macro expansion, and unresolved or ambiguous references can result in missing or approximate graph edges. SCIP can add resolved facts when an external `.scip` index is supplied.
 
@@ -43,7 +43,7 @@ Index a repository and print an MCP client configuration:
 ./target/release/verigraph init /path/to/repository
 ```
 
-By default this creates the repository's SQLite database in the OS user cache, outside the target repository. To write a client config file directly:
+By default this creates the repository's SQLite database in OS application data, outside the target repository, and registers it in the central registry. To write a client config file directly:
 
 ```sh
 ./target/release/verigraph init /path/to/repository --write cursor
@@ -62,7 +62,7 @@ To index and serve manually:
   --watch
 ```
 
-Both commands resolve the same default cache database from the repository path. Use `--db /path/to/database.db` on both commands when you want a custom location.
+Both commands resolve the same default application-data database from the repository path. Use `--db /path/to/database.db` on both commands when you want a custom project database location.
 
 `serve` expects an existing database. It performs schema migration before starting but does not run a repository index on startup. MCP clients start this process and communicate with it through stdio.
 
@@ -71,16 +71,17 @@ Both commands resolve the same default cache database from the repository path. 
 | Command | Purpose |
 |---|---|
 | `init [REPO] [--db PATH] [--write cursor\|vscode]` | Index a repository, resolve edges, and print or write client configuration. `REPO` defaults to `.`. |
+| `projects` | List repositories and project database paths in the local Verigraph registry. |
 | `index REPO [--db PATH] [--scip FILE]` | Incrementally index files, resolve static edges when files changed, and optionally apply SCIP resolution. |
 | `serve --repo PATH [--db PATH] [--scip FILE] [--watch]` | Run the MCP stdio server; optionally apply SCIP facts on startup and watch for file changes. |
 | `slice NODE_ID --repo PATH [--db PATH] [--budget N] [--hops N] [--json] [--include-configs]` | Print a token-budgeted graph context slice as Markdown or JSON. |
-| `verify FILE --repo PATH [--db PATH]` | Run the Python-only post-edit verification against the indexed state. |
+| `verify FILE --repo PATH [--db PATH]` | Run cross-language post-edit verification against the indexed state. |
 | `stats [--repo PATH] [--db PATH]` | Print file, node, edge, import, unresolved-reference, asset, and kind counts for the repository (default `.`). |
 | `count-tokens INPUT` | Count `cl100k_base` tokens in a text file; requires a build with `--features exact-tokens`. |
 | `export-bench [--repo PATH] [--db PATH] [--out PATH]` | Export graph edges as JSON for evaluation workflows. |
 | `embeddings [--repo PATH] [--db PATH] [--backend fastembed\|ollama] [--batch N]` | Build embeddings for the repository database. This command is only available in builds with `fastembed` or `embeddings`. |
 
-When `--db` is omitted, commands use the same per-repository database in the OS user cache. `stats`, `export-bench`, and `embeddings` use the current directory as the repository unless `--repo` is supplied. An explicit `--db` path remains available for existing databases and custom workflows. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
+When `--db` is omitted, commands use the same per-repository database under OS application data. The repository hash is derived from the canonical repository path, so different clones remain separate. `stats`, `export-bench`, and `embeddings` use the current directory as the repository unless `--repo` is supplied. An explicit `--db` path remains available for existing databases and custom workflows. For the full option list, use `verigraph --help` or `verigraph <command> --help`.
 
 ## MCP tools
 
@@ -91,14 +92,14 @@ The server registers these nine tools:
 | `verigraph_stats` | Returns file/node/edge/unresolved counts and the resolved call/inheritance reference rate. |
 | `verigraph_search_symbol` | Searches names and qualified names with FTS5, with a `LIKE` fallback. Optional vector reranking is available in an embeddings-enabled build when compatible vectors exist in the database. |
 | `verigraph_slice_context` | Returns a one- or multi-target subgraph context bundle, packed into a shared token budget. Optional config assets use a reserved part of the budget. |
-| `verigraph_verify_file` | Checks an edited Python file against the indexed graph snapshot. |
+| `verigraph_verify_file` | Checks an edited Python, JavaScript, or TypeScript file against the indexed graph snapshot. |
 | `verigraph_trace_callers` | Traverses inbound call edges up to the requested depth. |
 | `verigraph_trace_callees` | Traverses outbound call edges up to the requested depth. |
 | `verigraph_reindex_file` | Re-indexes one supported source or manifest file and resolves graph edges if it changed. |
 | `verigraph_find_dead_code` | Lists possible unreferenced functions/classes after excluding common entry points and, by default, test paths. Treat results as candidates, not proof of dead code. |
 | `verigraph_find_hotspots` | Ranks functions/classes by call/inheritance fan-in and total degree. |
 
-A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for Python edits or `reindex_file` to refresh the stored graph. Verification uses the pre-edit graph for comparison, so reindexing before verification removes the old baseline.
+A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for supported source edits or `reindex_file` to refresh the stored graph. Verification uses the pre-edit graph for comparison, so reindexing before verification removes the old baseline.
 
 ## Indexing and resolution
 

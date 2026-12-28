@@ -7,7 +7,7 @@
 ///   cargo test -p mcp --test stdio_smoke
 ///
 /// The test creates a temporary repository by default and indexes it into the
-/// OS cache database. It can instead use:
+/// OS application-data database. It can instead use:
 ///   - `cargo build --bin verigraph` to have been run first
 ///   - VERIGRAPH_DB and VERIGRAPH_REPO environment overrides
 use std::env;
@@ -31,14 +31,22 @@ fn binary_path() -> std::path::PathBuf {
     workspace_root().join("target/debug/verigraph")
 }
 
-fn user_cache_dir() -> PathBuf {
+fn user_data_dir() -> PathBuf {
+    if let Some(path) = env::var_os("VERIGRAPH_DATA_DIR") {
+        return PathBuf::from(path);
+    }
+
     #[cfg(target_os = "windows")]
     {
         if let Some(path) = env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(path);
+            return PathBuf::from(path).join("verigraph").join("data");
         }
         if let Some(home) = env::var_os("USERPROFILE") {
-            return PathBuf::from(home).join("AppData").join("Local");
+            return PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("verigraph")
+                .join("data");
         }
         PathBuf::from("C:\\")
     }
@@ -47,16 +55,28 @@ fn user_cache_dir() -> PathBuf {
     {
         env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|home| home.join("Library").join("Caches"))
+            .map(|home| {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("verigraph")
+            })
             .unwrap_or_else(env::temp_dir)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        env::var_os("XDG_CACHE_HOME")
+        env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .map(|path| path.join("verigraph"))
+            .or_else(|| {
+                env::var_os("HOME").map(|home| {
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("verigraph")
+                })
+            })
             .unwrap_or_else(env::temp_dir)
     }
 }
@@ -68,8 +88,7 @@ fn default_db_path(repo: &Path) -> PathBuf {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    user_cache_dir()
-        .join("verigraph")
+    user_data_dir()
         .join("repos")
         .join(format!("repo-{hash:016x}.db"))
 }
@@ -331,11 +350,21 @@ fn test_mcp_smoke() {
     child.wait().ok();
 
     if synthetic_repo {
+        let canonical_path = repo.to_string_lossy().replace('\\', "/");
         let _ = std::fs::remove_dir_all(&repo);
         let db = PathBuf::from(&db);
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+        let registry = user_data_dir().join("registry.db");
+        if registry.exists() {
+            if let Ok(conn) = rusqlite::Connection::open(registry) {
+                let _ = conn.execute(
+                    "DELETE FROM projects WHERE canonical_path = ?1",
+                    rusqlite::params![canonical_path],
+                );
+            }
+        }
     }
 }
 
@@ -448,7 +477,17 @@ fn test_mcp_watch_live_reindex() {
     child.kill().ok();
     std::thread::sleep(Duration::from_millis(100));
     child.wait().ok();
+    let canonical_path = tmp_root.to_string_lossy().replace('\\', "/");
     let _ = std::fs::remove_dir_all(&tmp_root);
+    let registry = user_data_dir().join("registry.db");
+    if registry.exists() {
+        if let Ok(conn) = rusqlite::Connection::open(registry) {
+            let _ = conn.execute(
+                "DELETE FROM projects WHERE canonical_path = ?1",
+                rusqlite::params![canonical_path],
+            );
+        }
+    }
 
     assert!(
         found_caller,
