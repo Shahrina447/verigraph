@@ -78,8 +78,15 @@ impl CallNodeIndex {
 
         for row in rows {
             let (id, kind, name, qualified_name, file_path) = row?;
-            by_file_name.insert((file_path.clone(), name.clone()), id.clone());
-            if kind == "func"
+            let method = kind == "func"
+                && id
+                    .split_once("::")
+                    .map(|(_, scoped_name)| scoped_name.contains('.'))
+                    .unwrap_or(false);
+            if !method {
+                by_file_name.insert((file_path.clone(), name.clone()), id.clone());
+            }
+            if method
                 && let Some((_, scoped_name)) = id.split_once("::")
                 && let Some((class_name, _)) = scoped_name.rsplit_once('.')
             {
@@ -89,11 +96,15 @@ impl CallNodeIndex {
                 );
             }
 
-            insert_unique(&mut global_by_name, name.clone(), &id);
+            if !method {
+                insert_unique(&mut global_by_name, name.clone(), &id);
+            }
             if let Some((pkg_dir, _)) = file_path.rsplit_once('/')
                 && !pkg_dir.is_empty()
             {
-                insert_unique(&mut by_pkg_name, (pkg_dir.to_string(), name), &id);
+                if !method {
+                    insert_unique(&mut by_pkg_name, (pkg_dir.to_string(), name), &id);
+                }
                 let segments: Vec<&str> = qualified_name.split('.').collect();
                 for start in 1..segments.len().saturating_sub(1) {
                     insert_unique(
@@ -499,13 +510,9 @@ fn resolve_call(
     }
 
     // ── Bare call resolution — in priority / confidence order ─────────────────
-
-    // Tier 1: enclosing class method (same-file exact).
-    if let Some(class_name) = enclosing_class
-        && let Some(id) = call_nodes.find(file_path, &format!("{class_name}.{head}"))
-    {
-        return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
-    }
+    // Bare calls never bind to arbitrary class methods. A bare `next(...)`
+    // can be a builtin/module function or package name, but it is not an
+    // implicit method call on the enclosing class.
     // Tier 1: same-file module-level symbol.
     if let Some(id) = call_nodes.find(file_path, head) {
         return Ok(CallResolution::Resolved(id, kinds::CONF_EXACT));
@@ -1135,6 +1142,38 @@ mod tests {
             .unwrap();
         assert_eq!(dst, "a.py::open");
         assert_eq!(stats.dropped_builtin, 0);
+    }
+
+    #[test]
+    fn bare_python_builtin_name_does_not_match_method() {
+        let conn = Connection::open_in_memory().unwrap();
+        slicer::schema::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('models.py','h','python',100,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line, end_line,
+             start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES ('models.py::Response.next','func','next','Response.next','models.py',1,2,0,20,'def next(self):','')",
+            [],
+        )
+        .unwrap();
+        let index = ModuleIndex::load(&conn, None).unwrap();
+        let call_nodes = CallNodeIndex::load(&conn).unwrap();
+        let result = resolve_call(
+            &conn,
+            &index,
+            &call_nodes,
+            "next",
+            "models.py",
+            Some("Response"),
+            false,
+        )
+        .unwrap();
+        assert!(!matches!(result, CallResolution::Resolved(_, _)));
     }
 
     #[test]

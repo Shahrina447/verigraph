@@ -93,13 +93,14 @@ The server registers these nine tools:
 | `verigraph_search_symbol` | Searches names and qualified names with FTS5, with a `LIKE` fallback. Optional vector reranking is available in an embeddings-enabled build when compatible vectors exist in the database. |
 | `verigraph_slice_context` | Returns a one- or multi-target subgraph context bundle, packed into a shared token budget. Optional config assets use a reserved part of the budget. |
 | `verigraph_verify_file` | Checks an edited Python, JavaScript, or TypeScript file against a preserved baseline snapshot and reports checked-node/call-site coverage. |
+| `verigraph_reset_verification_baseline` | Starts a fresh verification baseline from the live graph for a new edit task. |
 | `verigraph_trace_callers` | Traverses inbound call edges up to the requested depth. |
 | `verigraph_trace_callees` | Traverses outbound call edges up to the requested depth. |
 | `verigraph_reindex_file` | Re-indexes one supported source or manifest file and resolves graph edges if it changed. |
 | `verigraph_find_dead_code` | Lists possible unreferenced functions/classes after excluding common entry points and, by default, test paths. Treat results as candidates, not proof of dead code. |
 | `verigraph_find_hotspots` | Ranks functions/classes by call/inheritance fan-in and total degree. |
 
-A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, make an edit, then use `verify_file` for supported source edits or `reindex_file` to refresh the live graph. Verification reports coverage and uses a preserved pre-edit baseline; reindexing or watch updates do not overwrite that baseline within the server session.
+A typical agent flow is to search for a symbol, use its returned node ID with `slice_context`, then call `verigraph_reset_verification_baseline` at the start of an edit task. Make edits, use `verify_file` for supported source checks, or `reindex_file` to refresh the live graph. Verification uses baseline definitions and call sites plus live callers; reindexing or watch updates do not automatically replace the baseline. Re-run the reset tool for each independent task.
 
 ## Indexing and resolution
 
@@ -155,7 +156,7 @@ The MCP search tool only attempts vector reranking when invoked with `hybrid: tr
 | `crates/graphdb` | SQLite schema, migrations, SQL, row writers, and batch flush. |
 | `crates/resolver` | Module indexing, static edge resolution, and SCIP fallback. |
 | `crates/slicer` | Graph traversal, budget selection, token counting, and Markdown output. |
-| `crates/verifier` | Python syntax and graph-diff checks. |
+| `crates/verifier` | Python/JavaScript/TypeScript syntax and graph-diff checks with resettable verification baselines. |
 | `crates/mcp` | MCP tools, optional hybrid search, and filesystem watcher. |
 | `ui/` | Incomplete Next.js starter and graph-viewer prototype; not currently integrated with the Rust server. |
 | `results/` | Evaluation scripts and checked-in CSV/report artifacts. |
@@ -169,6 +170,8 @@ cargo test --workspace
 ```
 
 The repository's evaluation scripts and recorded outputs are under `results/`. Benchmark numbers depend on the repository snapshot, machine, enabled features, and database state; regenerate them before treating old result files as current performance claims. This README does not publish fixed indexing or retrieval scores.
+
+Use [results/BENCHMARK_PROVENANCE.md](/home/abdullah/D_Drive/verigraph/results/BENCHMARK_PROVENANCE.md) to distinguish historical mixed artifacts from rerun provenance, and [results/confidence_calibration.csv](/home/abdullah/D_Drive/verigraph/results/confidence_calibration.csv) for stored confidence-tier measurements.
 
 `results/score_b1.py` writes a `.metadata.json` sidecar for every B1 score. It records prediction/truth checksums, scoring metrics, platform/Python, and the Verigraph source revision. Supply `--repo`, `--db`, `--binary`, and `--features` to record the input repository revision, database and available SQLite WAL/SHM checksums, executable checksum, and build features:
 
@@ -184,7 +187,7 @@ python3 results/score_b1.py results/requests.edges.jsonl \
 ## Limitations to keep in mind
 
 - Static analysis cannot reliably resolve all dynamic, reflective, generated, or runtime-dependent behavior.
-- `verify` and `verigraph_verify_file` currently support Python only.
+- `verify` and `verigraph_verify_file` support Python, JavaScript, JSX, TypeScript, and TSX syntax/graph checks; constructor and keyword compatibility behavior is strongest for Python and static call-graph coverage remains approximate.
 - Token budgets use a byte-based heuristic unless built with `exact-tokens`.
 - No HTTP API or working browser graph application is currently implemented; the `ui/` directory is a prototype.
 - Dead-code and hotspot output depends on graph completeness and should guide investigation rather than be treated as authoritative.

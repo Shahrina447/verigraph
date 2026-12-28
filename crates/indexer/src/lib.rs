@@ -245,6 +245,18 @@ pub fn index_file(conn: &Connection, repo_root: &Path, rel_path: &str, now: i64)
 
 fn index_file_inner(conn: &Connection, repo_root: &Path, rel_path: &str, now: i64) -> Result<bool> {
     let full_path = repo_root.join(rel_path);
+    if full_path.is_symlink() {
+        remove_indexed_file_rows(conn, rel_path)?;
+        graphdb::rows::write_skipped_file(conn, rel_path, lang::SkipReason::Ignored, None, now)?;
+        return Ok(false);
+    }
+    let canonical_root = repo_root.canonicalize()?;
+    let canonical_full = full_path.canonicalize()?;
+    if canonical_full.strip_prefix(&canonical_root).is_err() {
+        remove_indexed_file_rows(conn, rel_path)?;
+        graphdb::rows::write_skipped_file(conn, rel_path, lang::SkipReason::Ignored, None, now)?;
+        return Ok(false);
+    }
     let bytes = fs::read(&full_path)?;
     let size = bytes.len();
 
@@ -315,6 +327,9 @@ fn collect_candidate_files(repo_root: &Path) -> Result<Vec<String>> {
     let mut candidates = Vec::new();
     for entry in WalkBuilder::new(repo_root).build().flatten() {
         let path = entry.path();
+        if path.is_symlink() {
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -488,6 +503,34 @@ mod tests {
             ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_rejects_symlinks_outside_repository() {
+        use std::os::unix::fs::symlink;
+
+        let root = local_test_root("symlink");
+        fs::write(root.join("inside.py"), "def inside():\n    pass\n").unwrap();
+        let outside = local_test_root("outside");
+        fs::write(outside.join("outside.py"), "def outside():\n    pass\n").unwrap();
+        symlink(outside.join("outside.py"), root.join("outside-link.py")).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        index_repository(&conn, &root).unwrap();
+
+        let linked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE file_path='outside-link.py'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 0);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     /// Parse + write a fixture exactly as the index paths do (writer creates

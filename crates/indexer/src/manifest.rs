@@ -16,6 +16,9 @@ pub fn parse_manifest(file_path: &str, source: &[u8]) -> Result<ParsedFile> {
         "pyproject.toml" => parse_pyproject_toml(&mut parsed, source)?,
         "package.json" => parse_package_json(&mut parsed, source)?,
         "Dockerfile" => parse_dockerfile(&mut parsed, source)?,
+        "Makefile" => {
+            entrypoint(&mut parsed, "make", None);
+        }
         _ if is_requirements_file(name) => parse_requirements_txt(&mut parsed, source)?,
         _ => {}
     }
@@ -27,7 +30,7 @@ pub fn is_manifest(file_path: &str) -> bool {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
     matches!(
         name,
-        "Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile"
+        "Cargo.toml" | "pyproject.toml" | "package.json" | "Dockerfile" | "Makefile"
     ) || is_requirements_file(name)
 }
 
@@ -312,6 +315,17 @@ mod tests {
         assert_eq!(rows.len(), 3);
         let serde_detail = rows.iter().find(|(_, k, _)| k == "serde").unwrap();
         assert_eq!(serde_detail.2.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn makefile_is_a_handled_manifest() {
+        assert!(is_manifest("Makefile"));
+        assert!(is_manifest("build/Makefile"));
+        let rows = assets_of(b"all:\n\techo ok\n", "Makefile");
+        assert!(
+            rows.iter()
+                .any(|(kind, key, _)| { kind == "entrypoint" && key == "make" })
+        );
     }
 
     #[test]

@@ -164,6 +164,9 @@ pub fn verify_file(
         let Some(current) = current_by_id.get(old.id.as_str()) else {
             continue;
         };
+        if has_variadic_kwargs(&current.kb_l0_sig) {
+            continue;
+        }
         if old.kb_l0_sig == current.kb_l0_sig {
             continue;
         }
@@ -185,16 +188,8 @@ pub fn verify_file(
             None
         };
         let call_sites = if let Some(class_name) = constructor_class_id {
-            let file_path = old.id.split_once("::").map(|(file, _)| file).unwrap_or("");
-            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE file_path=?1 AND name=?2")?;
-            let class_ids: Vec<String> = stmt
-                .query_map(params![file_path, class_name], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut sites = Vec::new();
-            for class_id in class_ids {
-                sites.extend(load_call_sites(conn, &class_id)?);
-            }
-            sites
+            let _ = class_name;
+            load_constructor_call_sites(conn, old)?
         } else {
             load_call_sites(conn, &old.id)?
         };
@@ -210,10 +205,12 @@ pub fn verify_file(
         };
         for dependent in call_sites {
             call_sites_checked += 1;
-            let Some(actual) = call_argument_count_at_site(repo_root, &dependent, call_symbol)?
-            else {
-                continue;
+            let actual = if old.name == "__init__" {
+                call_argument_count_at_site_any(repo_root, &dependent)?
+            } else {
+                call_argument_count_at_site(repo_root, &dependent, call_symbol)?
             };
+            let Some(actual) = actual else { continue };
             let was_compatible =
                 actual >= old_required && old_max.map_or(true, |max| actual <= max);
             let is_compatible = actual >= new_required && new_max.map_or(true, |max| actual <= max);
@@ -241,6 +238,9 @@ pub fn verify_file(
         let Some(current) = current_by_id.get(old.id.as_str()) else {
             continue;
         };
+        if has_variadic_kwargs(&current.kb_l0_sig) {
+            continue;
+        }
         let Some(old_params) = signature_parameters(&old.kb_l0_sig) else {
             continue;
         };
@@ -259,16 +259,8 @@ pub fn verify_file(
             None
         };
         let call_sites = if let Some(class_name) = constructor_class_id {
-            let file_path = old.id.split_once("::").map(|(file, _)| file).unwrap_or("");
-            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE file_path=?1 AND name=?2")?;
-            let class_ids: Vec<String> = stmt
-                .query_map(params![file_path, class_name], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut sites = Vec::new();
-            for class_id in class_ids {
-                sites.extend(load_call_sites(conn, &class_id)?);
-            }
-            sites
+            let _ = class_name;
+            load_constructor_call_sites(conn, old)?
         } else {
             load_call_sites(conn, &old.id)?
         };
@@ -478,33 +470,47 @@ struct Dependent {
     line: i64,
 }
 
-fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
-    let baseline_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM verification_baseline_call_sites",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if baseline_count > 0 {
-        let mut stmt = conn.prepare(
-            "SELECT src_file, call_line
-             FROM verification_baseline_call_sites
-             WHERE dst_id = ?1 AND kind = 'calls'",
-        )?;
-        let call_sites = stmt
-            .query_map(params![node_id], |row| {
-                Ok(Dependent {
-                    file: row.get(0)?,
-                    line: row.get(1)?,
-                })
-            })?
+fn load_constructor_call_sites(
+    conn: &Connection,
+    init_node: &IndexedNode,
+) -> Result<Vec<Dependent>> {
+    let Some((class_name, _)) = init_node.qualified_name.rsplit_once('.') else {
+        return Ok(Vec::new());
+    };
+    let file_path = init_node
+        .id
+        .split_once("::")
+        .map(|(file, _)| file)
+        .unwrap_or("");
+    let mut class_stmt = conn.prepare("SELECT id FROM nodes WHERE file_path=?1 AND name=?2")?;
+    let mut class_ids: Vec<String> = class_stmt
+        .query_map(params![file_path, class_name], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut index = 0;
+    while index < class_ids.len() {
+        let parent_id = class_ids[index].clone();
+        let mut child_stmt =
+            conn.prepare("SELECT src_id FROM edges WHERE dst_id=?1 AND kind='inherits'")?;
+        let children: Vec<String> = child_stmt
+            .query_map(params![parent_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut all = call_sites;
-        all.sort_by(|a, b| (&a.file, &a.line).cmp(&(&b.file, &b.line)));
-        all.dedup_by(|a, b| a.file == b.file && a.line == b.line);
-        return Ok(all);
+        for child in children {
+            if !class_ids.contains(&child) {
+                class_ids.push(child);
+            }
+        }
+        index += 1;
     }
+
+    let mut sites = Vec::new();
+    for class_id in class_ids {
+        sites.extend(load_call_sites(conn, &class_id)?);
+    }
+    Ok(sites)
+}
+
+fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT n.file_path, cs.call_line
          FROM edge_call_sites cs
@@ -513,56 +519,48 @@ fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
          WHERE cs.dst_id = ?1 AND cs.kind = 'calls' AND e.confidence >= 0.80
          UNION
          SELECT i.file_path, i.line
-         FROM imports i WHERE i.resolved_node_id = ?1",
+         FROM imports i WHERE i.resolved_node_id = ?1
+         UNION
+         SELECT src_file, call_line
+         FROM verification_baseline_call_sites
+         WHERE dst_id = ?1 AND kind = 'calls'",
     )?;
-    Ok(stmt
+    let mut all: Vec<Dependent> = stmt
         .query_map(params![node_id], |row| {
             Ok(Dependent {
                 file: row.get(0)?,
                 line: row.get(1)?,
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    all.sort_by(|a, b| (&a.file, &a.line).cmp(&(&b.file, &b.line)));
+    all.dedup_by(|a, b| a.file == b.file && a.line == b.line);
+    Ok(all)
 }
 
 fn load_call_sites(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
-    let baseline_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM verification_baseline_call_sites",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if baseline_count > 0 {
-        let mut stmt = conn.prepare(
-            "SELECT src_file, call_line
-             FROM verification_baseline_call_sites
-             WHERE dst_id = ?1 AND kind = 'calls'",
-        )?;
-        return Ok(stmt
-            .query_map(params![node_id], |row| {
-                Ok(Dependent {
-                    file: row.get(0)?,
-                    line: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?);
-    }
     let mut stmt = conn.prepare(
-        "SELECT n.file_path, cs.call_line
+        "SELECT DISTINCT n.file_path, cs.call_line
          FROM edge_call_sites cs
          JOIN edges e ON e.src_id = cs.src_id AND e.dst_id = cs.dst_id AND e.kind = cs.kind
          JOIN nodes n ON n.id = cs.src_id
-         WHERE cs.dst_id = ?1 AND cs.kind = 'calls' AND e.confidence >= 0.80",
+         WHERE cs.dst_id = ?1 AND cs.kind = 'calls' AND e.confidence >= 0.80
+         UNION
+         SELECT src_file, call_line
+         FROM verification_baseline_call_sites
+         WHERE dst_id = ?1 AND kind = 'calls'",
     )?;
-    Ok(stmt
+    let mut all: Vec<Dependent> = stmt
         .query_map(params![node_id], |row| {
             Ok(Dependent {
                 file: row.get(0)?,
                 line: row.get(1)?,
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    all.sort_by(|a, b| (&a.file, &a.line).cmp(&(&b.file, &b.line)));
+    all.dedup_by(|a, b| a.file == b.file && a.line == b.line);
+    Ok(all)
 }
 
 fn find_renamed_symbol<'a>(
@@ -601,6 +599,20 @@ fn normalize_signature(signature: &str, name: &str) -> String {
     } else {
         signature.to_string()
     }
+}
+
+fn has_variadic_kwargs(signature: &str) -> bool {
+    let open = match signature.find('(') {
+        Some(open) => open,
+        None => return false,
+    };
+    let close = match matching_paren(signature, open) {
+        Some(close) => close,
+        None => return false,
+    };
+    split_top_level(&signature[open + 1..close], ',')
+        .into_iter()
+        .any(|parameter| parameter.trim().starts_with("**"))
 }
 
 fn signature_arity(signature: &str) -> Option<(usize, Option<usize>)> {
@@ -647,6 +659,40 @@ fn call_argument_count(expression: &str) -> Option<usize> {
         return Some(0);
     }
     Some(split_top_level(args, ',').len())
+}
+
+fn find_call_argument_count_any(node: Node<'_>, source: &[u8], line: usize) -> Option<usize> {
+    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
+        if let Some(arguments) = node.child_by_field_name("arguments") {
+            return Some(arguments.named_child_count());
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(count) = find_call_argument_count_any(child, source, line) {
+            return Some(count);
+        }
+    }
+    None
+}
+
+fn call_argument_count_at_site_any(repo_root: &Path, site: &Dependent) -> Result<Option<usize>> {
+    let path = Path::new(&site.file);
+    let Some(language) = language_for_path(path) else {
+        return Ok(None);
+    };
+    let source = fs::read(repo_root.join(path))
+        .with_context(|| format!("reading dependent call-site file {}", path.display()))?;
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let Some(tree) = parser.parse(&source, None) else {
+        return Ok(None);
+    };
+    Ok(find_call_argument_count_any(
+        tree.root_node(),
+        &source,
+        site.line as usize,
+    ))
 }
 
 fn call_argument_count_at_site(
@@ -1153,6 +1199,100 @@ mod tests {
     }
 
     #[test]
+    fn inherited_constructor_gain_reports_subclass_callers() {
+        let root = std::env::temp_dir().join(format!(
+            "verigraph-inherited-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("api.py"),
+            "class Base:\n    def __init__(self, value):\n        self.value = value\n\nclass Child(Base):\n    pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller.py"),
+            "from api import Child\ndef run():\n    return Child(1)\n",
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        let api = parse_file(
+            "api.py",
+            std::fs::read(root.join("api.py")).unwrap().as_slice(),
+        )
+        .unwrap();
+        let caller = parse_file(
+            "caller.py",
+            std::fs::read(root.join("caller.py")).unwrap().as_slice(),
+        )
+        .unwrap();
+        write_parsed_file(&conn, &api, "api-h1", 0).unwrap();
+        write_parsed_file(&conn, &caller, "caller-h1", 0).unwrap();
+
+        let base_id: String = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE file_path='api.py' AND name='Base'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let child_id: String = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE file_path='api.py' AND name='Child'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let caller_id: String = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE file_path='caller.py' AND name='run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO edges (src_id,dst_id,kind,confidence,source_tier)
+             VALUES (?1,?2,'inherits',1.0,'ast_scope')",
+            params![child_id, base_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (src_id,dst_id,kind,call_line,call_expr,confidence,source_tier)
+             VALUES (?1,?2,'calls',3,'Child(1)',1.0,'test')",
+            params![caller_id, child_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edge_call_sites (src_id,dst_id,kind,call_line,call_expr)
+             VALUES (?1,?2,'calls',3,'Child(1)')",
+            params![caller_id, child_id],
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("api.py"),
+            "class Base:\n    def __init__(self, value, required):\n        self.value = value\n\nclass Child(Base):\n    pass\n",
+        )
+        .unwrap();
+        let report = verify_file(&conn, &root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch"),
+            "inherited constructor gain should report caller mismatch, got {:?}",
+            report.diagnostics
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn new_required_init_parameter_reports_constructor_call() {
         let root = std::env::temp_dir().join(format!(
             "verigraph-init-{}-{}",
@@ -1231,6 +1371,25 @@ mod tests {
             report.diagnostics
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn variadic_kwargs_change_does_not_flag_named_keyword_call() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(a=1)\n",
+        );
+        fixture.edit("api.py", "def target(**kw):\n    return kw\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch"),
+            "variadic kwargs should accept named keyword calls, got {:?}",
+            report.diagnostics
+        );
     }
 
     #[test]

@@ -13,5 +13,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Compile benchmark Python scripts
+        run: python3 -m compileall -q scripts results
       - name: Run workspace tests
         run: cargo test --workspace

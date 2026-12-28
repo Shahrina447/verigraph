@@ -233,6 +233,7 @@ fn test_mcp_smoke() {
         "verigraph_stats",
         "verigraph_slice_context",
         "verigraph_verify_file",
+        "verigraph_reset_verification_baseline",
         "verigraph_search_symbol",
         "verigraph_trace_callers",
         "verigraph_trace_callees",
@@ -283,6 +284,19 @@ fn test_mcp_smoke() {
             "tool {name} inputSchema.properties must be an object: {schema:?}"
         );
     }
+
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"verigraph_reset_verification_baseline","arguments":{}}}"#,
+    );
+    let reset_resp = read_msg(&mut reader);
+    let reset: serde_json::Value =
+        serde_json::from_str(&reset_resp).expect("baseline reset response valid JSON");
+    assert_eq!(reset["id"], 10);
+    assert_eq!(
+        reset["result"]["content"][0]["text"].as_str(),
+        Some(r#"{"status":"baseline_reset"}"#)
+    );
 
     // -----------------------------------------------------------------------
     // 3. verigraph_search_symbol — must return at least 1 hit for "send"

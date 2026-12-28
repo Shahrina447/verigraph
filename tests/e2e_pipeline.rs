@@ -5,6 +5,122 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 #[test]
+fn verification_baseline_unions_live_callers() {
+    let repo = temp_repo("baseline-live");
+    let db_path = repo.join("test.db");
+    fs::write(repo.join("a.py"), "def helper(value):\n    return value\n").unwrap();
+    fs::write(
+        repo.join("b.py"),
+        "from a import helper\n\ndef old_caller():\n    return helper(1)\n",
+    )
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    slicer::schema::init_db(&conn).unwrap();
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+    graphdb::reset_verification_baseline(&conn).unwrap();
+
+    fs::write(
+        repo.join("b.py"),
+        "def old_caller_removed():\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("c.py"),
+        "from a import helper\n\ndef new_caller():\n    return helper(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("a.py"),
+        "def helper(value, required):\n    return value + required\n",
+    )
+    .unwrap();
+
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+
+    let report = verifier::verify_file(&conn, &repo, "a.py").unwrap();
+    assert_eq!(report.status, "fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "arity_mismatch" && diagnostic.file == "c.py"),
+        "expected live caller in c.py to be checked, got {:?}",
+        report.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn edit_sequences_match_full_rebuild() {
+    let repo = temp_repo("edit-sequence");
+    fs::write(repo.join("a.py"), "def helper(value):\n    return value\n").unwrap();
+    fs::write(
+        repo.join("b.py"),
+        "from a import helper\n\ndef main():\n    return helper(1)\n",
+    )
+    .unwrap();
+
+    let incremental = repo.join("incremental.db");
+    let conn = Connection::open(&incremental).unwrap();
+    slicer::schema::init_db(&conn).unwrap();
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+
+    for step in 0..12 {
+        let source = if step % 3 == 0 {
+            format!("def helper(value, extra{step}):\n    return value\n")
+        } else if step % 3 == 1 {
+            format!("# edit {step}\ndef helper(value):\n    return value\n")
+        } else {
+            format!("def helper(value):\n    return value + {step}\n")
+        };
+        fs::write(repo.join("a.py"), source).unwrap();
+        indexer::index_repository(&conn, &repo).unwrap();
+        resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+
+        let full = repo.join(format!("full-{step}.db"));
+        let full_conn = Connection::open(&full).unwrap();
+        slicer::schema::init_db(&full_conn).unwrap();
+        indexer::index_repository(&full_conn, &repo).unwrap();
+        resolver::resolve_edges_with_repo(&full_conn, Some(&repo)).unwrap();
+
+        let incremental_edges: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT s.qualified_name,d.qualified_name,e.kind
+                 FROM edges e JOIN nodes s ON s.id=e.src_id JOIN nodes d ON d.id=e.dst_id
+                 ORDER BY s.qualified_name,d.qualified_name,e.kind",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let full_edges: Vec<(String, String, String)> = full_conn
+            .prepare(
+                "SELECT s.qualified_name,d.qualified_name,e.kind
+                 FROM edges e JOIN nodes s ON s.id=e.src_id JOIN nodes d ON d.id=e.dst_id
+                 ORDER BY s.qualified_name,d.qualified_name,e.kind",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            incremental_edges, full_edges,
+            "incremental graph differed from full rebuild at step {step}"
+        );
+        let _ = fs::remove_file(full);
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn incremental_reindex_preserves_dependents() {
     let repo = temp_repo("incremental");
     let db_path = repo.join("test.db");

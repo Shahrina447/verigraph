@@ -165,8 +165,16 @@ def invoke_verifier(binary: Path, database: Path, worktree: Path, file_path: str
             raise RuntimeError(f"MCP tool call failed: {result['error']}")
         content = result["result"]["content"]
         report = json.loads(next(block["text"] for block in content if block.get("type") == "text"))
-        if "status" not in report or "diagnostics" not in report or "latency_ms" not in report:
+        required = ("status", "diagnostics", "latency_ms", "coverage")
+        missing = [key for key in required if key not in report]
+        if missing:
             raise RuntimeError(f"verifier returned an incomplete report: {report}")
+        coverage = report["coverage"]
+        if not isinstance(coverage, dict):
+            raise RuntimeError(f"verifier coverage is not an object: {coverage}")
+        for key in ("indexed_nodes_checked", "call_sites_checked", "status", "message"):
+            if key not in coverage:
+                raise RuntimeError(f"verifier coverage missing '{key}': {coverage}")
         return report
     finally:
         if process.stdin:
@@ -371,6 +379,7 @@ def run_case(binary: Path, repos_dir: Path, db_dir: Path, case: tuple[Any, ...])
         "expected_site": {"file": expected[0], "line": expected[1]} if expected else None,
         "latency_ms": report["latency_ms"],
         "status": report["status"],
+        "coverage": report["coverage"],
         "diagnostic_kinds": sorted({d.get("kind", "") for d in diagnostics}),
         "diagnostics": diagnostics,
     }

@@ -278,6 +278,21 @@ impl VerigraphServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
+    #[tool(
+        description = "Start a fresh verification baseline from the live graph. Call this once when beginning a new edit task so later verify_file calls compare against this state."
+    )]
+    async fn verigraph_reset_verification_baseline(&self) -> Result<CallToolResult, McpError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| McpError::internal_error("lock poisoned", None))?;
+        graphdb::reset_verification_baseline(&conn)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            r#"{"status":"baseline_reset"}"#,
+        )]))
+    }
+
     // -----------------------------------------------------------------------
     // Tool 3: FTS5 symbol search — agents don't need exact node IDs
     // -----------------------------------------------------------------------

@@ -1,0 +1,13 @@
+repo,confidence_tier,total,predicted_precision_pct
+requests,0.95,486,96.09053497942386
+requests,0.90,6,0.0
+requests,0.80,1,100.0
+requests,0.50,0,0
+django,0.95,17276,92.37091919425792
+django,0.90,354,19.491525423728813
+django,0.80,167,65.86826347305389
+django,0.50,185,2.7027027027027026
+excalidraw,0.95,16727,78.64530399952173
+excalidraw,0.90,353,15.864022662889518
+excalidraw,0.80,2,0.0
+excalidraw,0.50,14,0.0

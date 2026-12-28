@@ -16,6 +16,9 @@ results/bench_phase*/
 results/*
 !results/budget_sweep.py
 !results/budget_sweep.csv
+!results/confidence_calibration.csv
+!results/BENCHMARK_PROVENANCE.md
+!results/fresh_evaluation_report.md
 
 pyproject.toml
 uv.lock
