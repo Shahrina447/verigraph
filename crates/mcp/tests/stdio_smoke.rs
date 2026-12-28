@@ -6,13 +6,16 @@
 /// Run with:
 ///   cargo test -p mcp --test stdio_smoke
 ///
-/// Requires:
+/// The test creates a temporary repository by default and indexes it into the
+/// OS cache database. It can instead use:
 ///   - `cargo build --bin verigraph` to have been run first
-///   - VERIGRAPH_DB and VERIGRAPH_REPO env vars, or the defaults below
+///   - VERIGRAPH_DB and VERIGRAPH_REPO environment overrides
 use std::env;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn workspace_root() -> std::path::PathBuf {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -28,25 +31,84 @@ fn binary_path() -> std::path::PathBuf {
     workspace_root().join("target/debug/verigraph")
 }
 
-fn db_path() -> String {
-    env::var("VERIGRAPH_DB").unwrap_or_else(|_| {
+fn user_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(path) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(path);
+        }
+        if let Some(home) = env::var_os("USERPROFILE") {
+            return PathBuf::from(home).join("AppData").join("Local");
+        }
+        PathBuf::from("C:\\")
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library").join("Caches"))
+            .unwrap_or_else(env::temp_dir)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .unwrap_or_else(env::temp_dir)
+    }
+}
+
+fn default_db_path(repo: &Path) -> PathBuf {
+    let canonical_repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in canonical_repo.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    user_cache_dir()
+        .join("verigraph")
+        .join("repos")
+        .join(format!("repo-{hash:016x}.db"))
+}
+
+fn db_path(repo: &Path) -> String {
+    env::var("VERIGRAPH_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_db_path(repo))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn repo_path() -> String {
+    env::var("VERIGRAPH_REPO").unwrap_or_else(|_| {
         workspace_root()
-            .join("requests.db")
+            .join("test-fixtures")
+            .join("requests-smoke")
             .to_string_lossy()
             .into_owned()
     })
 }
 
-fn repo_path() -> String {
-    env::var("VERIGRAPH_REPO").unwrap_or_else(|_| {
-        let home = env::var("HOME").unwrap_or_else(|_| "/home/shahrina-khan".to_string());
-        let candidate = format!("{home}/codegraph-bench/repos/requests");
-        if std::path::Path::new(&candidate).exists() {
-            candidate
-        } else {
-            workspace_root().to_string_lossy().into_owned()
-        }
-    })
+fn create_smoke_repo() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let repo = env::temp_dir().join(format!(
+        "verigraph_mcp_smoke_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(repo.join("src/requests")).unwrap();
+    std::fs::write(
+        repo.join("src/requests/adapters.py"),
+        "class HTTPAdapter:\n    def send(self):\n        return True\n",
+    )
+    .unwrap();
+    repo
 }
 
 /// Send a newline-delimited JSON-RPC message over MCP stdio.
@@ -77,16 +139,28 @@ fn test_mcp_smoke() {
         "Binary not found at {bin:?}. Run `cargo build --bin verigraph` first."
     );
 
-    let db = db_path();
-    let repo = repo_path();
+    let synthetic_repo = env::var_os("VERIGRAPH_REPO").is_none();
+    let repo = if synthetic_repo {
+        create_smoke_repo()
+    } else {
+        PathBuf::from(repo_path())
+    };
+    let repo = repo.canonicalize().unwrap_or(repo);
+    let db = db_path(&repo);
 
-    assert!(
-        std::path::Path::new(&db).exists(),
-        "DB not found at {db}; configure VERIGRAPH_DB or index a repository first."
-    );
+    let mut index_args = vec!["index".to_string(), repo.to_string_lossy().into_owned()];
+    if let Some(explicit_db) = env::var_os("VERIGRAPH_DB") {
+        index_args.push("--db".to_string());
+        index_args.push(explicit_db.to_string_lossy().into_owned());
+    }
+    let index_status = Command::new(&bin)
+        .args(index_args)
+        .status()
+        .expect("failed to run verigraph index");
+    assert!(index_status.success(), "verigraph index failed");
 
     let mut child = Command::new(&bin)
-        .args(["serve", "--db", &db, "--repo", &repo])
+        .args(["serve", "--db", &db, "--repo", repo.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -101,24 +175,36 @@ fn test_mcp_smoke() {
     // -----------------------------------------------------------------------
     // 1. initialize
     // -----------------------------------------------------------------------
-    send_msg(stdin, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0.1"}}}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0.1"}}}"#,
+    );
     let init_resp = read_msg(&mut reader);
-    let init: serde_json::Value = serde_json::from_str(&init_resp).expect("initialize response is valid JSON");
+    let init: serde_json::Value =
+        serde_json::from_str(&init_resp).expect("initialize response is valid JSON");
     assert_eq!(init["id"], 1, "initialize id mismatch");
-    assert!(init["result"]["capabilities"]["tools"].is_object(), "tools capability missing");
+    assert!(
+        init["result"]["capabilities"]["tools"].is_object(),
+        "tools capability missing"
+    );
 
     // initialized notification (no response expected)
-    send_msg(stdin, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
 
     // -----------------------------------------------------------------------
     // 2. tools/list — verify all tools are registered with valid JSON schemas
     // -----------------------------------------------------------------------
-    send_msg(stdin, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    );
     let list_resp = read_msg(&mut reader);
-    let list: serde_json::Value = serde_json::from_str(&list_resp).expect("tools/list is valid JSON");
-    let tool_objs = list["result"]["tools"]
-        .as_array()
-        .expect("tools array");
+    let list: serde_json::Value =
+        serde_json::from_str(&list_resp).expect("tools/list is valid JSON");
+    let tool_objs = list["result"]["tools"].as_array().expect("tools array");
     let tools: Vec<String> = tool_objs
         .iter()
         .map(|t| t["name"].as_str().unwrap_or("").to_string())
@@ -142,14 +228,23 @@ fn test_mcp_smoke() {
         );
     }
 
-    send_msg(stdin, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"verigraph_stats","arguments":{}}}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"verigraph_stats","arguments":{}}}"#,
+    );
     let stats_resp = read_msg(&mut reader);
-    let stats: serde_json::Value = serde_json::from_str(&stats_resp).expect("stats response valid JSON");
-    let stats_text = stats["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+    let stats: serde_json::Value =
+        serde_json::from_str(&stats_resp).expect("stats response valid JSON");
+    let stats_text = stats["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("{}");
     let stats_data: serde_json::Value =
         serde_json::from_str(stats_text).expect("stats content is JSON");
     for field in ["files", "nodes", "edges", "unresolved", "resolution_rate"] {
-        assert!(stats_data.get(field).is_some(), "missing stats field {field}");
+        assert!(
+            stats_data.get(field).is_some(),
+            "missing stats field {field}"
+        );
     }
 
     for tool_obj in tool_objs {
@@ -173,11 +268,18 @@ fn test_mcp_smoke() {
     // -----------------------------------------------------------------------
     // 3. verigraph_search_symbol — must return at least 1 hit for "send"
     // -----------------------------------------------------------------------
-    send_msg(stdin, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verigraph_search_symbol","arguments":{"query":"send","limit":5}}}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verigraph_search_symbol","arguments":{"query":"send","limit":5}}}"#,
+    );
     let search_resp = read_msg(&mut reader);
-    let search: serde_json::Value = serde_json::from_str(&search_resp).expect("search response valid JSON");
-    let search_text = search["result"]["content"][0]["text"].as_str().unwrap_or("[]");
-    let hits: serde_json::Value = serde_json::from_str(search_text).unwrap_or(serde_json::json!([]));
+    let search: serde_json::Value =
+        serde_json::from_str(&search_resp).expect("search response valid JSON");
+    let search_text = search["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("[]");
+    let hits: serde_json::Value =
+        serde_json::from_str(search_text).unwrap_or(serde_json::json!([]));
     assert!(
         hits.as_array().map(|a| !a.is_empty()).unwrap_or(false),
         "verigraph_search_symbol returned no hits for 'send'"
@@ -186,9 +288,13 @@ fn test_mcp_smoke() {
     // -----------------------------------------------------------------------
     // 4. verigraph_slice_context — must return Markdown within token budget
     // -----------------------------------------------------------------------
-    send_msg(stdin, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verigraph_slice_context","arguments":{"node_id":"src/requests/adapters.py::HTTPAdapter.send","budget":1200,"hops":2}}}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verigraph_slice_context","arguments":{"node_id":"src/requests/adapters.py::HTTPAdapter.send","budget":1200,"hops":2}}}"#,
+    );
     let slice_resp = read_msg(&mut reader);
-    let slice: serde_json::Value = serde_json::from_str(&slice_resp).expect("slice response valid JSON");
+    let slice: serde_json::Value =
+        serde_json::from_str(&slice_resp).expect("slice response valid JSON");
     let slice_text = slice["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         slice_text.contains("Verigraph Context Slice"),
@@ -202,14 +308,18 @@ fn test_mcp_smoke() {
             .and_then(|s| s.trim().split('/').next())
             .and_then(|s| s.trim().parse().ok())
             .expect("parseable Token budget line");
-        assert!(used <= 1200, "reported token usage {used} exceeded budget 1200");
+        assert!(
+            used <= 1200,
+            "reported token usage {used} exceeded budget 1200"
+        );
     } else {
         panic!("missing Token budget line in slice_context output");
     }
     // Rough char upper bound including Markdown framing overhead
     assert!(
         slice_text.len() <= 7500,
-        "slice_context response exceeded char bound (got {} chars)", slice_text.len()
+        "slice_context response exceeded char bound (got {} chars)",
+        slice_text.len()
     );
 
     // -----------------------------------------------------------------------
@@ -219,6 +329,14 @@ fn test_mcp_smoke() {
     // Give it a moment to exit cleanly
     std::thread::sleep(Duration::from_millis(100));
     child.wait().ok();
+
+    if synthetic_repo {
+        let _ = std::fs::remove_dir_all(&repo);
+        let db = PathBuf::from(&db);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
 }
 
 #[test]
@@ -256,7 +374,12 @@ fn test_mcp_watch_live_reindex() {
 
     let db_path = tmp_root.join("watch.db");
     let index_status = Command::new(&bin)
-        .args(["index", tmp_root.to_str().unwrap(), "--db", db_path.to_str().unwrap()])
+        .args([
+            "index",
+            tmp_root.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
         .status()
         .expect("failed to run verigraph index");
     assert!(index_status.success(), "verigraph index failed");
@@ -285,7 +408,10 @@ fn test_mcp_watch_live_reindex() {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"watch-smoke","version":"0.1"}}}"#,
     );
     let _ = read_msg(&mut reader);
-    send_msg(stdin, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
 
     // Give notify watcher a brief moment to register inotify watches
     std::thread::sleep(Duration::from_millis(150));
@@ -309,7 +435,9 @@ fn test_mcp_watch_live_reindex() {
         send_msg(stdin, &req);
         let resp = read_msg(&mut reader);
         let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        let text = parsed["result"]["content"][0]["text"].as_str().unwrap_or("");
+        let text = parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
         last_text = text.to_string();
         if text.contains("src/app.ts::run") {
             found_caller = true;
