@@ -211,9 +211,8 @@ pub fn verify_file(
                 call_argument_count_at_site(repo_root, &dependent, call_symbol)?
             };
             let Some(actual) = actual else { continue };
-            let was_compatible =
-                actual >= old_required && old_max.map_or(true, |max| actual <= max);
-            let is_compatible = actual >= new_required && new_max.map_or(true, |max| actual <= max);
+            let was_compatible = actual >= old_required && old_max.is_none_or(|max| actual <= max);
+            let is_compatible = actual >= new_required && new_max.is_none_or(|max| actual <= max);
             if was_compatible && !is_compatible {
                 diagnostics.push(Diagnostic {
                     kind: "arity_mismatch".into(),
@@ -661,15 +660,16 @@ fn call_argument_count(expression: &str) -> Option<usize> {
     Some(split_top_level(args, ',').len())
 }
 
-fn find_call_argument_count_any(node: Node<'_>, source: &[u8], line: usize) -> Option<usize> {
-    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
-        if let Some(arguments) = node.child_by_field_name("arguments") {
-            return Some(arguments.named_child_count());
-        }
+fn find_call_argument_count_any(node: Node<'_>, line: usize) -> Option<usize> {
+    if matches!(node.kind(), "call" | "call_expression")
+        && node.start_position().row + 1 == line
+        && let Some(arguments) = node.child_by_field_name("arguments")
+    {
+        return Some(arguments.named_child_count());
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if let Some(count) = find_call_argument_count_any(child, source, line) {
+        if let Some(count) = find_call_argument_count_any(child, line) {
             return Some(count);
         }
     }
@@ -690,7 +690,6 @@ fn call_argument_count_at_site_any(repo_root: &Path, site: &Dependent) -> Result
     };
     Ok(find_call_argument_count_any(
         tree.root_node(),
-        &source,
         site.line as usize,
     ))
 }
@@ -774,26 +773,26 @@ fn find_call_keyword_names(
     line: usize,
     symbol: &str,
 ) -> Option<HashSet<String>> {
-    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
-        if let Some(function) = node.child_by_field_name("function")
-            && let Ok(function_name) = function.utf8_text(source)
+    if matches!(node.kind(), "call" | "call_expression")
+        && node.start_position().row + 1 == line
+        && let Some(function) = node.child_by_field_name("function")
+        && let Ok(function_name) = function.utf8_text(source)
+    {
+        let called_name = function_name.trim().rsplit(['.', ':']).next()?;
+        if called_name == symbol
+            && let Some(arguments) = node.child_by_field_name("arguments")
         {
-            let called_name = function_name.trim().rsplit(['.', ':']).next()?;
-            if called_name == symbol
-                && let Some(arguments) = node.child_by_field_name("arguments")
-            {
-                let mut names = HashSet::new();
-                let mut cursor = arguments.walk();
-                for child in arguments.named_children(&mut cursor) {
-                    if child.kind() == "keyword_argument"
-                        && let Some(name) = child.child_by_field_name("name")
-                        && let Ok(name) = name.utf8_text(source)
-                    {
-                        names.insert(name.to_string());
-                    }
+            let mut names = HashSet::new();
+            let mut cursor = arguments.walk();
+            for child in arguments.named_children(&mut cursor) {
+                if child.kind() == "keyword_argument"
+                    && let Some(name) = child.child_by_field_name("name")
+                    && let Ok(name) = name.utf8_text(source)
+                {
+                    names.insert(name.to_string());
                 }
-                return Some(names);
             }
+            return Some(names);
         }
     }
 
@@ -843,16 +842,16 @@ fn find_call_argument_count(
     line: usize,
     symbol: &str,
 ) -> Option<usize> {
-    if matches!(node.kind(), "call" | "call_expression") && node.start_position().row + 1 == line {
-        if let Some(function) = node.child_by_field_name("function")
-            && let Ok(function_name) = function.utf8_text(source)
+    if matches!(node.kind(), "call" | "call_expression")
+        && node.start_position().row + 1 == line
+        && let Some(function) = node.child_by_field_name("function")
+        && let Ok(function_name) = function.utf8_text(source)
+    {
+        let called_name = function_name.trim().rsplit(['.', ':']).next()?;
+        if called_name == symbol
+            && let Some(arguments) = node.child_by_field_name("arguments")
         {
-            let called_name = function_name.trim().rsplit(['.', ':']).next()?;
-            if called_name == symbol
-                && let Some(arguments) = node.child_by_field_name("arguments")
-            {
-                return Some(arguments.named_child_count());
-            }
+            return Some(arguments.named_child_count());
         }
     }
 

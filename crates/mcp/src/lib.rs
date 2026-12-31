@@ -892,15 +892,20 @@ pub(crate) fn reindex_single_file(
     let changed = indexer::index_file(conn, repo_root, &rel_path, now)?;
     if changed {
         resolver::resolve_edges_with_repo(conn, Some(repo_root))?;
+        graphdb::snapshot_verification_baseline(conn)?;
     }
 
     Ok(changed)
 }
 
 /// Remove all indexed graph/FTS records for a deleted source or manifest file.
-pub(crate) fn remove_deleted_file(conn: &Connection, rel_path: &str) -> Result<()> {
+pub(crate) fn remove_deleted_file_with_repo(
+    conn: &Connection,
+    rel_path: &str,
+    repo_root: Option<&Path>,
+) -> Result<()> {
     clear_file_records(conn, rel_path)?;
-    resolver::resolve_edges(conn)?;
+    resolver::resolve_edges_with_repo(conn, repo_root)?;
     Ok(())
 }
 
@@ -1048,7 +1053,7 @@ mod tests {
             .unwrap();
         assert_eq!(initial_edges, 0, "the duplicate targets must be ambiguous");
 
-        remove_deleted_file(&conn, "src/two.py").unwrap();
+        remove_deleted_file_with_repo(&conn, "src/two.py", None).unwrap();
 
         let edge: String = conn
             .query_row(
@@ -1075,6 +1080,72 @@ mod tests {
             .unwrap();
         assert_eq!(caller_outbound, 1);
         assert_eq!(target_inbound, 1);
+    }
+
+    #[test]
+    fn deletion_with_repo_root_preserves_tsconfig_alias_resolution() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "verigraph-alias-delete-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("src/barrel")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@app/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/barrel/math.ts"),
+            "export function add(a: number, b: number): number { return a + b; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/barrel/index.ts"),
+            "export * from './math';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            "import { add } from '@app/barrel';\nexport function run(): number { return add(1, 2); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/unrelated.ts"), "export const unused = 1;\n").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        graphdb::schema::init_db(&conn).unwrap();
+        indexer::index_repository(&conn, &root).unwrap();
+        resolver::resolve_edges_with_repo(&conn, Some(&root)).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges
+                 WHERE kind='calls' AND src_id='src/app.ts::run'
+                   AND dst_id='src/barrel/math.ts::add'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 1);
+
+        remove_deleted_file_with_repo(&conn, "src/unrelated.ts", Some(&root)).unwrap();
+
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges
+                 WHERE kind='calls' AND src_id='src/app.ts::run'
+                   AND dst_id='src/barrel/math.ts::add'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

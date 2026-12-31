@@ -109,7 +109,9 @@ pub fn spawn_watcher(
                                     }
                                 }
                                 Ok(db) => {
-                                    if let Err(e) = crate::remove_deleted_file(&db, &rel_path) {
+                                    if let Err(e) =
+                                        crate::remove_deleted_file_with_repo(&db, &rel_path, Some(&watch_root))
+                                    {
                                         eprintln!(
                                             "[verigraph-watcher] failed to remove {rel_path}: {e}"
                                         );

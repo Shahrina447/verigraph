@@ -287,21 +287,20 @@ fn walk_node(
                         .chars()
                         .next()
                         .is_some_and(|c| c.is_ascii_uppercase())
+                    && let Some(left_node) = left
                 {
-                    if let Some(left_node) = left {
-                        let var_name = match left_node.kind() {
-                            "identifier" => node_text(left_node, source),
-                            "attribute" => left_node
-                                .child_by_field_name("attribute")
-                                .map(|n| node_text(n, source))
-                                .unwrap_or_default(),
-                            _ => String::new(),
-                        };
-                        if !var_name.is_empty() {
-                            if let Some(scope) = bindings_stack.last_mut() {
-                                scope.insert(var_name, bare_type);
-                            }
-                        }
+                    let var_name = match left_node.kind() {
+                        "identifier" => node_text(left_node, source),
+                        "attribute" => left_node
+                            .child_by_field_name("attribute")
+                            .map(|n| node_text(n, source))
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    if !var_name.is_empty()
+                        && let Some(scope) = bindings_stack.last_mut()
+                    {
+                        scope.insert(var_name, bare_type);
                     }
                 }
             } else if let (Some(left_node), Some(right_node)) = (left, right) {
@@ -399,10 +398,10 @@ fn collect_class_field_annotations(body: Node, source: &[u8], bindings: &mut Bin
             // node with an optional `type` field. The assignment is wrapped in
             // an `expression_statement` as a direct child of the class block.
             "expression_statement" => {
-                if let Some(inner) = stmt.named_child(0) {
-                    if inner.kind() == "assignment" {
-                        record_annotated_assignment(inner, source, bindings);
-                    }
+                if let Some(inner) = stmt.named_child(0)
+                    && inner.kind() == "assignment"
+                {
+                    record_annotated_assignment(inner, source, bindings);
                 }
             }
             "assignment" => {
@@ -420,12 +419,11 @@ fn collect_class_field_annotations(body: Node, source: &[u8], bindings: &mut Bin
                     let Some(inner) = stmt.named_child(j as u32) else {
                         continue;
                     };
-                    if inner.kind() == "function_definition"
-                        || inner.kind() == "async_function_definition"
+                    if (inner.kind() == "function_definition"
+                        || inner.kind() == "async_function_definition")
+                        && let Some(fn_body) = inner.child_by_field_name("body")
                     {
-                        if let Some(fn_body) = inner.child_by_field_name("body") {
-                            scan_method_body_for_annotations(fn_body, source, bindings);
-                        }
+                        scan_method_body_for_annotations(fn_body, source, bindings);
                     }
                 }
             }
@@ -448,11 +446,42 @@ fn scan_method_body_for_annotations(body: Node, source: &[u8], bindings: &mut Bi
         } else {
             None
         };
-        if let Some(node) = target {
-            if node.kind() == "assignment" {
-                record_annotated_assignment(node, source, bindings);
-            }
+        if let Some(node) = target
+            && node.kind() == "assignment"
+        {
+            record_annotated_assignment(node, source, bindings);
+            record_constructor_assignment(node, source, bindings);
         }
+    }
+}
+
+fn record_constructor_assignment(node: Node, source: &[u8], bindings: &mut Bindings) {
+    if node.child_by_field_name("type").is_some() {
+        return;
+    }
+    let Some(left) = node.child_by_field_name("left") else {
+        return;
+    };
+    let Some(right) = node.child_by_field_name("right") else {
+        return;
+    };
+    if right.kind() != "call" {
+        return;
+    }
+    let Some(function) = right.child_by_field_name("function") else {
+        return;
+    };
+    let constructor = node_text(function, source);
+    let name = match left.kind() {
+        "identifier" => node_text(left, source),
+        "attribute" => left
+            .child_by_field_name("attribute")
+            .map(|node| node_text(node, source))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    if !name.is_empty() {
+        binding::record_constructor(bindings, &name, &constructor);
     }
 }
 
@@ -543,7 +572,7 @@ fn extract_bare_type(type_text: &str) -> String {
     let t = type_text.trim();
     // No brackets → return as-is if it looks like a class name.
     if !t.contains('[') {
-        return t.split('.').last().unwrap_or(t).to_string();
+        return t.split('.').next_back().unwrap_or(t).to_string();
     }
     // Extract the content inside the outermost brackets.
     let Some(open) = t.find('[') else {
@@ -746,6 +775,32 @@ class Car:
         assert!(
             r.iter().any(|s| s == "Engine.run"),
             "expected Engine.run from annotated self.engine in __init__. All refs: {r:?}"
+        );
+    }
+
+    #[test]
+    fn constructor_assignment_in_init_resolves_field_call() {
+        let src = b"\
+class Redis:
+    def get(self, key): pass
+
+class Session:
+    def __init__(self):
+        self.client = Redis()
+
+    def get(self, key): pass
+
+    def run(self):
+        self.client.get(\"k\")";
+        let parsed = parse_python_file("a.py", src).unwrap();
+        let refs: Vec<String> = parsed.refs().iter().map(|r| r.raw_symbol.clone()).collect();
+        assert!(
+            refs.iter().any(|symbol| symbol == "Redis.get"),
+            "constructor-bound field call should resolve to Redis.get, refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|symbol| symbol == "self.client.get"),
+            "constructor-bound field call should not remain raw"
         );
     }
 

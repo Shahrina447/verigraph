@@ -342,7 +342,7 @@ pub fn resolve_edges_with_repo(
             .trim_end_matches("()")
             .to_string();
 
-        if file_path.ends_with(".py") && lang::external::is_python_test_assertion(&raw_symbol) {
+        if file_path.ends_with(".py") && lang::external::is_python_test_assertion(raw_symbol) {
             stats.external_skipped += 1;
             continue;
         }
@@ -351,7 +351,7 @@ pub fn resolve_edges_with_repo(
             conn,
             &index,
             &call_nodes,
-            &raw_symbol,
+            raw_symbol,
             &file_path,
             enclosing_class.as_deref(),
             is_jsx_component_ref,
@@ -365,7 +365,7 @@ pub fn resolve_edges_with_repo(
                         dst_id: &dst_id,
                         kind: kinds::EDGE_CALLS,
                         call_line: Some(line),
-                        call_expr: Some(&raw_symbol),
+                        call_expr: Some(raw_symbol),
                         confidence,
                         source_tier: kinds::TIER_AST_SCOPE,
                     },

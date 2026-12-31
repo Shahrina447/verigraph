@@ -413,17 +413,8 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
 /// updates. Callers that intentionally start a fresh verification baseline
 /// can use `reset_verification_baseline`.
 pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
-    let existing: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM verification_baseline_nodes",
-        [],
-        |row| row.get(0),
-    )?;
-    if existing != 0 {
-        return Ok(());
-    }
-
     conn.execute_batch(
-        "INSERT OR REPLACE INTO verification_baseline_nodes
+        "INSERT OR IGNORE INTO verification_baseline_nodes
          (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
          SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
          FROM nodes;
@@ -431,7 +422,17 @@ pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()>
          INSERT INTO verification_baseline_imports
          (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
          SELECT file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line
-         FROM imports;
+          FROM imports i
+          WHERE NOT EXISTS (
+              SELECT 1 FROM verification_baseline_imports b
+              WHERE b.file_path = i.file_path
+                AND b.module_path = i.module_path
+                AND b.symbol_name IS i.symbol_name
+                AND b.alias IS i.alias
+                AND b.is_wildcard = i.is_wildcard
+                AND b.is_reexport = i.is_reexport
+                AND b.line = i.line
+          );
 
          INSERT OR REPLACE INTO verification_baseline_call_sites
          (src_id, dst_id, kind, call_line, call_expr, src_file)
@@ -495,6 +496,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "old");
+    }
+
+    #[test]
+    fn verification_baseline_adds_new_nodes_without_overwriting_existing_ones() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py','h','python',1,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes
+             (id, kind, name, qualified_name, file_path, start_line, end_line,
+              start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES ('a.py::old','func','old','a.old','a.py',1,1,0,1,'def old():','')",
+            [],
+        )
+        .unwrap();
+        snapshot_verification_baseline(&conn).unwrap();
+
+        conn.execute(
+            "UPDATE nodes SET kb_l0_sig='def old(value):' WHERE id='a.py::old'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('b.py','h','python',1,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes
+             (id, kind, name, qualified_name, file_path, start_line, end_line,
+              start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES ('b.py::new','func','new','b.new','b.py',1,1,0,1,'def new():','')",
+            [],
+        )
+        .unwrap();
+        snapshot_verification_baseline(&conn).unwrap();
+
+        let old_sig: String = conn
+            .query_row(
+                "SELECT kb_l0_sig FROM verification_baseline_nodes WHERE id='a.py::old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let new_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_baseline_nodes WHERE id='b.py::new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_sig, "def old():");
+        assert_eq!(new_count, 1);
     }
 
     #[test]

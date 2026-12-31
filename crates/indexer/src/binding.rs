@@ -42,12 +42,10 @@ pub fn rewrite_receiver(raw_symbol: String, stack: &BindingStack) -> String {
     if let Some(without_self) = raw_symbol
         .strip_prefix("self.")
         .or_else(|| raw_symbol.strip_prefix("cls."))
+        && let Some((field, rest)) = without_self.split_once('.')
+        && let Some(ty) = lookup(stack, field)
     {
-        if let Some((field, rest)) = without_self.split_once('.')
-            && let Some(ty) = lookup(stack, field)
-        {
-            return format!("{ty}.{rest}");
-        }
+        return format!("{ty}.{rest}");
     }
 
     raw_symbol

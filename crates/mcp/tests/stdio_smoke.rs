@@ -371,13 +371,13 @@ fn test_mcp_smoke() {
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db.display()));
         let registry = user_data_dir().join("registry.db");
-        if registry.exists() {
-            if let Ok(conn) = rusqlite::Connection::open(registry) {
-                let _ = conn.execute(
-                    "DELETE FROM projects WHERE canonical_path = ?1",
-                    rusqlite::params![canonical_path],
-                );
-            }
+        if registry.exists()
+            && let Ok(conn) = rusqlite::Connection::open(registry)
+        {
+            let _ = conn.execute(
+                "DELETE FROM projects WHERE canonical_path = ?1",
+                rusqlite::params![canonical_path],
+            );
         }
     }
 }
@@ -494,13 +494,13 @@ fn test_mcp_watch_live_reindex() {
     let canonical_path = tmp_root.to_string_lossy().replace('\\', "/");
     let _ = std::fs::remove_dir_all(&tmp_root);
     let registry = user_data_dir().join("registry.db");
-    if registry.exists() {
-        if let Ok(conn) = rusqlite::Connection::open(registry) {
-            let _ = conn.execute(
-                "DELETE FROM projects WHERE canonical_path = ?1",
-                rusqlite::params![canonical_path],
-            );
-        }
+    if registry.exists()
+        && let Ok(conn) = rusqlite::Connection::open(registry)
+    {
+        let _ = conn.execute(
+            "DELETE FROM projects WHERE canonical_path = ?1",
+            rusqlite::params![canonical_path],
+        );
     }
 
     assert!(

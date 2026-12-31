@@ -85,7 +85,7 @@ When `--db` is omitted, commands use the same per-repository database under OS a
 
 ## MCP tools
 
-The server registers these nine tools:
+The server registers these ten tools:
 
 | Tool | Behavior |
 |---|---|
@@ -187,6 +187,7 @@ python3 results/score_b1.py results/requests.edges.jsonl \
 ## Limitations to keep in mind
 
 - Static analysis cannot reliably resolve all dynamic, reflective, generated, or runtime-dependent behavior.
+- `--watch` keeps the live graph current, but it does not automatically replace the verification baseline; call `verigraph_reset_verification_baseline` once per independent edit task.
 - `verify` and `verigraph_verify_file` support Python, JavaScript, JSX, TypeScript, and TSX syntax/graph checks; constructor and keyword compatibility behavior is strongest for Python and static call-graph coverage remains approximate.
 - Token budgets use a byte-based heuristic unless built with `exact-tokens`.
 - No HTTP API or working browser graph application is currently implemented; the `ui/` directory is a prototype.
