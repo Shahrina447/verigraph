@@ -138,14 +138,14 @@ pub fn verify_file(
             });
         } else {
             for dependent in dependents {
-                if !call_site_still_references(repo_root, &dependent, &old.name) {
-                    continue;
-                }
-                call_sites_checked += 1;
-                diagnostics.push(Diagnostic {
+                let lines = current_reference_lines(conn, repo_root, &dependent.file, &old.name)?;
+                for line in lines {
+                    call_sites_checked += 1;
+                    let dependent_file = dependent.file.clone();
+                    diagnostics.push(Diagnostic {
                     kind: kind.into(),
-                    file: dependent.file,
-                    line: dependent.line,
+                    file: dependent_file,
+                    line,
                     symbol: old.name.clone(),
                     expected: old.name.clone(),
                     actual: replacement.unwrap_or("removed").to_string(),
@@ -158,6 +158,7 @@ pub fn verify_file(
                         format!("Call or import still references removed symbol '{}'.", old.name)
                     },
                 });
+                }
             }
         }
         continue;
@@ -207,23 +208,72 @@ pub fn verify_file(
             &old.name
         };
         for dependent in call_sites {
-            if !call_site_still_references(repo_root, &dependent, &old.name) {
-                continue;
-            }
-            call_sites_checked += 1;
-            let actual = if old.name == "__init__" {
-                call_argument_count_at_site_any(repo_root, &dependent)?
+            let symbol_for_lookup = if old.name == "__init__" {
+                constructor_class_id
+                    .unwrap_or(&old.name)
+                    .rsplit(['.', ':'])
+                    .next()
+                    .unwrap_or(&old.name)
             } else {
-                call_argument_count_at_site(repo_root, &dependent, call_symbol)?
+                &old.name
             };
-            let Some(actual) = actual else { continue };
-            let was_compatible = actual >= old_required && old_max.is_none_or(|max| actual <= max);
-            let is_compatible = actual >= new_required && new_max.is_none_or(|max| actual <= max);
-            if was_compatible && !is_compatible {
-                diagnostics.push(Diagnostic {
+            let alias_name = if old.name == "__init__" {
+                None
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT alias FROM verification_baseline_imports
+                     WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
+                )?;
+                let aliases: Vec<String> = stmt
+                    .query_map(params![dependent.file.as_str(), old.name], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                aliases.first().cloned()
+            };
+            let call_symbol_for_call_sites = alias_name.as_deref().unwrap_or(call_symbol);
+            let lines = if old.name == "__init__" {
+                let names = constructor_reference_names(conn, old)?;
+                let mut lines = Vec::new();
+                for name in names {
+                    lines.extend(current_reference_lines(
+                        conn,
+                        repo_root,
+                        &dependent.file,
+                        &name,
+                    )?);
+                }
+                lines
+            } else {
+                current_reference_lines(conn, repo_root, &dependent.file, symbol_for_lookup)?
+            };
+            for line in lines {
+                call_sites_checked += 1;
+                let actual = if old.name == "__init__" {
+                    let dependent_at_line = Dependent {
+                        file: dependent.file.clone(),
+                        line,
+                    };
+                    call_argument_count_at_site_any(repo_root, &dependent_at_line)?
+                } else {
+                    let dependent_at_line = Dependent {
+                        file: dependent.file.clone(),
+                        line,
+                    };
+                    call_argument_count_at_site(
+                        repo_root,
+                        &dependent_at_line,
+                        call_symbol_for_call_sites,
+                    )?
+                };
+                let Some(actual) = actual else { continue };
+                let was_compatible =
+                    actual >= old_required && old_max.is_none_or(|max| actual <= max);
+                let is_compatible =
+                    actual >= new_required && new_max.is_none_or(|max| actual <= max);
+                if was_compatible && !is_compatible {
+                    diagnostics.push(Diagnostic {
                     kind: "arity_mismatch".into(),
-                    file: dependent.file,
-                    line: dependent.line,
+                    file: dependent.file.clone(),
+                        line,
                     symbol: old.name.clone(),
                     expected: format_arity(new_required, new_max),
                     actual: actual.to_string(),
@@ -233,6 +283,7 @@ pub fn verify_file(
                         format_arity(new_required, new_max)
                     ),
                 });
+                }
             }
         }
     }
@@ -278,20 +329,64 @@ pub fn verify_file(
         } else {
             &old.name
         };
+        let alias_name = if old.name == "__init__" {
+            None
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT alias FROM verification_baseline_imports
+                 WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
+            )?;
+            let first_file = call_sites
+                .first()
+                .map(|site| site.file.as_str())
+                .unwrap_or("");
+            let aliases: Vec<String> = stmt
+                .query_map(params![first_file, old.name], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            aliases.first().cloned()
+        };
+        let keyword_call_symbol = alias_name.as_deref().unwrap_or(call_symbol);
         for dependent in call_sites {
-            if !call_site_still_references(repo_root, &dependent, &old.name) {
-                continue;
-            }
-            call_sites_checked += 1;
-            let dependent_file = dependent.file.clone();
-            let dependent_line = dependent.line;
-            let Some(keywords) = call_keyword_names_at_site(repo_root, &dependent, call_symbol)?
-            else {
-                continue;
+            let symbol_for_lookup = if old.name == "__init__" {
+                constructor_class_id
+                    .unwrap_or(&old.name)
+                    .rsplit(['.', ':'])
+                    .next()
+                    .unwrap_or(&old.name)
+            } else {
+                &old.name
             };
-            for keyword in keywords {
-                if old_params.contains(&keyword) && !new_params.contains(&keyword) {
-                    diagnostics.push(Diagnostic {
+            let lines = if old.name == "__init__" {
+                let names = constructor_reference_names(conn, old)?;
+                let mut lines = Vec::new();
+                for name in names {
+                    lines.extend(current_reference_lines(
+                        conn,
+                        repo_root,
+                        &dependent.file,
+                        &name,
+                    )?);
+                }
+                lines
+            } else {
+                current_reference_lines(conn, repo_root, &dependent.file, symbol_for_lookup)?
+            };
+            for line in lines {
+                call_sites_checked += 1;
+                let dependent_file = dependent.file.clone();
+                let dependent_line = line;
+                let dependent_at_line = Dependent {
+                    file: dependent.file.clone(),
+                    line,
+                };
+                let Some(keywords) =
+                    call_keyword_names_at_site(repo_root, &dependent_at_line, keyword_call_symbol)?
+                else {
+                    continue;
+                };
+                for keyword in keywords {
+                    if old_params.contains(&keyword) && !new_params.contains(&keyword) {
+                        diagnostics.push(Diagnostic {
                         kind: "arity_mismatch".into(),
                         file: dependent_file.clone(),
                         line: dependent_line,
@@ -303,6 +398,7 @@ pub fn verify_file(
                             old.name
                         ),
                     });
+                    }
                 }
             }
         }
@@ -383,14 +479,14 @@ struct IndexedNode {
 }
 
 fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>> {
-    let baseline_count: i64 = conn
+    let baseline_file: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM verification_baseline_nodes",
-            [],
+            "SELECT COUNT(*) FROM verification_baseline_files WHERE file_path = ?1",
+            [file],
             |row| row.get(0),
         )
         .unwrap_or(0);
-    if baseline_count > 0 {
+    if baseline_file > 0 {
         let mut stmt = conn.prepare(
             "SELECT id, kind, name, qualified_name, start_line, kb_l0_sig
              FROM verification_baseline_nodes WHERE file_path = ?1
@@ -429,10 +525,22 @@ fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>>
 }
 
 fn load_indexed_imports(conn: &Connection, file: &str) -> Result<Vec<ImportRow>> {
-    let mut stmt = conn.prepare(
+    let baseline_file: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_files WHERE file_path = ?1",
+            [file],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let table = if baseline_file > 0 {
+        "verification_baseline_imports"
+    } else {
+        "imports"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
-         FROM verification_baseline_imports WHERE file_path = ?1",
-    )?;
+         FROM {table} WHERE file_path = ?1"
+    ))?;
     Ok(stmt
         .query_map(params![file], |row| {
             Ok(ImportRow {
@@ -452,19 +560,60 @@ struct Dependent {
     line: i64,
 }
 
-fn call_site_still_references(repo_root: &Path, dependent: &Dependent, symbol: &str) -> bool {
+fn current_reference_lines(
+    conn: &Connection,
+    repo_root: &Path,
+    file: &str,
+    symbol: &str,
+) -> Result<Vec<i64>> {
     if symbol == "__init__" {
-        return true;
+        return Ok(Vec::new());
     }
-    let path = repo_root.join(&dependent.file);
-    let Ok(source) = fs::read_to_string(path) else {
-        return true;
+    let path = repo_root.join(file);
+    let Ok(source) = fs::read(path) else {
+        return Ok(Vec::new());
     };
-    let line = dependent.line.saturating_sub(1) as usize;
-    let Some(source_line) = source.lines().nth(line) else {
-        return true;
+    let parsed = match parse_file(file, &source) {
+        Ok(parsed) => parsed,
+        Err(_) => return Ok(Vec::new()),
     };
-    source_line.contains(symbol)
+    let baseline_aliases: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT alias FROM verification_baseline_imports
+             WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
+        )?;
+        stmt.query_map(params![file, symbol], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut names = vec![symbol.to_string()];
+    names.extend(baseline_aliases);
+
+    let mut current_lines = parsed
+        .refs()
+        .iter()
+        .filter(|reference| {
+            reference
+                .raw_symbol
+                .rsplit(['.', ':'])
+                .next()
+                .is_some_and(|tail| names.iter().any(|name| name == tail))
+        })
+        .map(|reference| reference.line)
+        .collect::<Vec<_>>();
+    current_lines.extend(
+        parsed
+            .imports()
+            .iter()
+            .filter(|import| {
+                import.symbol_name.as_deref() == Some(symbol)
+                    || names
+                        .iter()
+                        .any(|name| import.alias.as_deref() == Some(name))
+            })
+            .map(|import| import.line),
+    );
+
+    Ok(current_lines)
 }
 
 fn load_constructor_call_sites(
@@ -505,6 +654,52 @@ fn load_constructor_call_sites(
         sites.extend(load_call_sites(conn, &class_id)?);
     }
     Ok(sites)
+}
+
+fn constructor_reference_names(conn: &Connection, init_node: &IndexedNode) -> Result<Vec<String>> {
+    let Some((class_name, _)) = init_node.qualified_name.rsplit_once('.') else {
+        return Ok(Vec::new());
+    };
+    let file_path = init_node
+        .id
+        .split_once("::")
+        .map(|(file, _)| file)
+        .unwrap_or("");
+    let mut stmt = conn.prepare("SELECT id, name FROM nodes WHERE file_path=?1")?;
+    let all_nodes: Vec<(String, String)> = stmt
+        .query_map(params![file_path], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut class_ids = all_nodes
+        .iter()
+        .filter(|(_, name)| name == class_name)
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    while index < class_ids.len() {
+        let parent_id = class_ids[index].clone();
+        let mut child_stmt =
+            conn.prepare("SELECT src_id FROM edges WHERE dst_id=?1 AND kind='inherits'")?;
+        let children: Vec<String> = child_stmt
+            .query_map(params![parent_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for child in children {
+            if !class_ids.contains(&child) {
+                class_ids.push(child);
+            }
+        }
+        index += 1;
+    }
+    let mut names = Vec::new();
+    for id in class_ids {
+        if let Some(name) = all_nodes
+            .iter()
+            .find(|(node_id, _)| node_id == &id)
+            .map(|(_, name)| name.clone())
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 fn load_dependents(conn: &Connection, node_id: &str) -> Result<Vec<Dependent>> {
@@ -1510,6 +1705,96 @@ mod tests {
                 .iter()
                 .all(|diagnostic| diagnostic.kind != "removed_callee"),
             "fixed caller should not retain removed-symbol diagnostic"
+        );
+    }
+
+    #[test]
+    fn shifted_caller_line_still_reports_arity_mismatch() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        fixture.edit(
+            "caller.py",
+            "from api import target\n\n# shifted line\ndef run():\n    return target(1)\n",
+        );
+        fixture.edit(
+            "api.py",
+            "def target(value, required):\n    return value + required\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch" && d.file == "caller.py"),
+            "shifted caller must be matched by reparsing"
+        );
+    }
+
+    #[test]
+    fn aliased_caller_still_reports_arity_mismatch() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target as alias\ndef run():\n    return alias(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        fixture.edit(
+            "api.py",
+            "def target(value, required):\n    return value + required\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch" && d.file == "caller.py"),
+            "aliased caller must be matched through baseline import alias"
+        );
+    }
+
+    #[test]
+    fn aliased_fixed_caller_does_not_report_stale_rename() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target as alias\ndef run():\n    return alias(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        fixture.edit(
+            "caller.py",
+            "from api import replacement as alias\ndef run():\n    return alias(1)\n",
+        );
+        fixture.edit("api.py", "def replacement(value):\n    return value\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "removed_callee"),
+            "renamed aliased caller should not retain stale diagnostics"
+        );
+    }
+
+    #[test]
+    fn multiline_removed_import_is_not_silently_passed() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import (\n    target,\n)\ndef run():\n    return target(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        fixture.edit("api.py", "def replacement(value):\n    return value\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "removed_callee" || d.kind == "renamed_export"),
+            "multiline removed import should still report old target"
         );
     }
 

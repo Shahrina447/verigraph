@@ -193,7 +193,7 @@ impl VerigraphServer {
             eprintln!("[verigraph] read-path tuning failed: {error}");
         }
         if let Err(error) = graphdb::snapshot_verification_baseline(&conn) {
-            eprintln!("[verigraph] verification baseline snapshot failed: {error}");
+            eprintln!("[verigraph] verification baseline startup snapshot failed: {error}");
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

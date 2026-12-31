@@ -231,7 +231,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             alias TEXT,
             is_wildcard INTEGER NOT NULL,
             is_reexport INTEGER NOT NULL,
-            line INTEGER NOT NULL
+            line INTEGER NOT NULL,
+            resolved_node_id TEXT
         );
         CREATE TABLE IF NOT EXISTS verification_baseline_call_sites (
             src_id TEXT NOT NULL,
@@ -276,6 +277,18 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
     if !has_resolved_node_id {
         conn.execute_batch(
             "ALTER TABLE unresolved_refs ADD COLUMN resolved_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;",
+        )?;
+    }
+    let has_baseline_import_target: bool = conn
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('verification_baseline_imports')
+             WHERE name = 'resolved_node_id'",
+        )?
+        .exists([])?;
+    if !has_baseline_import_target {
+        conn.execute_batch(
+            "ALTER TABLE verification_baseline_imports
+             ADD COLUMN resolved_node_id TEXT;",
         )?;
     }
     // Migrate: add skipped_files table
@@ -369,7 +382,8 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
             alias TEXT,
             is_wildcard INTEGER NOT NULL,
             is_reexport INTEGER NOT NULL,
-            line INTEGER NOT NULL
+            line INTEGER NOT NULL,
+            resolved_node_id TEXT
         );
         CREATE TABLE IF NOT EXISTS verification_baseline_call_sites (
             src_id TEXT NOT NULL,
@@ -436,6 +450,15 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
 /// updates. Callers that intentionally start a fresh verification baseline
 /// can use `reset_verification_baseline`.
 pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    let existing_files: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM verification_baseline_files",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing_files != 0 {
+        return Ok(());
+    }
+
     conn.execute_batch(
         "INSERT OR IGNORE INTO verification_baseline_files(file_path)
          SELECT file_path FROM files;",
@@ -446,20 +469,12 @@ pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()>
          SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
          FROM nodes;
 
-         INSERT INTO verification_baseline_imports
-         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line)
-         SELECT file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line
-          FROM imports i
-          WHERE NOT EXISTS (
-              SELECT 1 FROM verification_baseline_imports b
-              WHERE b.file_path = i.file_path
-                AND b.module_path = i.module_path
-                AND b.symbol_name IS i.symbol_name
-                AND b.alias IS i.alias
-                AND b.is_wildcard = i.is_wildcard
-                AND b.is_reexport = i.is_reexport
-                AND b.line = i.line
-          );
+         INSERT OR IGNORE INTO verification_baseline_imports
+         (file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line,
+          resolved_node_id)
+         SELECT file_path, module_path, symbol_name, alias, is_wildcard, is_reexport, line,
+                resolved_node_id
+         FROM imports;
 
          INSERT OR REPLACE INTO verification_baseline_call_sites
          (src_id, dst_id, kind, call_line, call_expr, src_file)
@@ -491,6 +506,14 @@ pub fn snapshot_verification_baseline_for_file(
          (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
          SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
          FROM nodes WHERE file_path = ?1",
+        [file_path],
+    )?;
+    conn.execute(
+        "DELETE FROM verification_baseline_imports WHERE file_path = ?1",
+        [file_path],
+    )?;
+    conn.execute(
+        "DELETE FROM verification_baseline_call_sites WHERE src_file = ?1",
         [file_path],
     )?;
     Ok(())
@@ -542,7 +565,7 @@ mod tests {
             [],
         )
         .unwrap();
-        snapshot_verification_baseline(&conn).unwrap();
+        snapshot_verification_baseline_for_file(&conn, "b.py").unwrap();
         let name: String = conn
             .query_row(
                 "SELECT name FROM verification_baseline_nodes WHERE id='a.py::old'",
@@ -551,6 +574,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "old");
+    }
+
+    #[test]
+    fn verification_baseline_snapshot_does_not_replace_existing_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files (file_path, content_hash, language, size_bytes, last_indexed_at)
+             VALUES ('a.py','h','python',1,0);
+             INSERT INTO nodes
+             (id, kind, name, qualified_name, file_path, start_line, end_line,
+              start_byte, end_byte, kb_l0_sig, kb_l1_contract)
+             VALUES ('a.py::target','func','target','a.target','a.py',1,1,0,1,'def target(value):','');
+             INSERT INTO verification_baseline_files(file_path)
+             VALUES ('a.py');
+             INSERT INTO verification_baseline_nodes
+             (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
+             VALUES ('a.py::target','func','target','a.target','a.py',1,'def target(value):');",
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE nodes SET kb_l0_sig='def target(value, required):' WHERE id='a.py::target'",
+            [],
+        )
+        .unwrap();
+        snapshot_verification_baseline(&conn).unwrap();
+
+        let sig: String = conn
+            .query_row(
+                "SELECT kb_l0_sig FROM verification_baseline_nodes WHERE id='a.py::target'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sig, "def target(value):");
     }
 
     #[test]
@@ -592,7 +651,7 @@ mod tests {
             [],
         )
         .unwrap();
-        snapshot_verification_baseline(&conn).unwrap();
+        snapshot_verification_baseline_for_file(&conn, "b.py").unwrap();
 
         let old_sig: String = conn
             .query_row(
