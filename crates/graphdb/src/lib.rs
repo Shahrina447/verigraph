@@ -9,5 +9,6 @@ pub use rows::{
 pub use schema::{
     SECONDARY_INDEX_COUNT, SECONDARY_INDEXES, TABLES, create_secondary_indexes, database_is_clean,
     drop_secondary_indexes, init_db, is_semantic_kind, migrate_db, refresh_call_counts,
-    reset_verification_baseline, snapshot_verification_baseline, tune_read_connection,
+    reset_verification_baseline, snapshot_verification_baseline,
+    snapshot_verification_baseline_for_file, tune_read_connection,
 };

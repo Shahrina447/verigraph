@@ -221,6 +221,9 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             start_line INTEGER NOT NULL,
             kb_l0_sig TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS verification_baseline_files (
+            file_path TEXT PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS verification_baseline_imports (
             file_path TEXT NOT NULL,
             module_path TEXT NOT NULL,
@@ -329,6 +332,23 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
     if !has_asset_detail {
         conn.execute_batch("ALTER TABLE asset_refs ADD COLUMN detail TEXT;")?;
     }
+    let has_baseline_files: bool = conn
+        .prepare(
+            "SELECT 1 FROM sqlite_master
+             WHERE type='table' AND name='verification_baseline_files'",
+        )?
+        .exists([])?;
+    if !has_baseline_files {
+        conn.execute_batch(
+            "CREATE TABLE verification_baseline_files (
+                file_path TEXT PRIMARY KEY
+             );",
+        )?;
+    }
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO verification_baseline_files(file_path)
+         SELECT DISTINCT file_path FROM verification_baseline_nodes;",
+    )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS verification_baseline_nodes (
             id TEXT PRIMARY KEY,
@@ -338,6 +358,9 @@ pub fn migrate_db(conn: &Connection) -> Result<()> {
             file_path TEXT NOT NULL,
             start_line INTEGER NOT NULL,
             kb_l0_sig TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_baseline_files (
+            file_path TEXT PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS verification_baseline_imports (
             file_path TEXT NOT NULL,
@@ -414,6 +437,10 @@ pub fn refresh_call_counts(conn: &Connection) -> Result<()> {
 /// can use `reset_verification_baseline`.
 pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
+        "INSERT OR IGNORE INTO verification_baseline_files(file_path)
+         SELECT file_path FROM files;",
+    )?;
+    conn.execute_batch(
         "INSERT OR IGNORE INTO verification_baseline_nodes
          (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
          SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
@@ -442,11 +469,39 @@ pub fn snapshot_verification_baseline(conn: &Connection) -> rusqlite::Result<()>
     )
 }
 
+pub fn snapshot_verification_baseline_for_file(
+    conn: &Connection,
+    file_path: &str,
+) -> rusqlite::Result<()> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM verification_baseline_files WHERE file_path = ?1",
+        [file_path],
+        |row| row.get(0),
+    )?;
+    if exists != 0 {
+        return Ok(());
+    }
+
+    conn.execute(
+        "INSERT OR IGNORE INTO verification_baseline_files(file_path) VALUES (?1)",
+        [file_path],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO verification_baseline_nodes
+         (id, kind, name, qualified_name, file_path, start_line, kb_l0_sig)
+         SELECT id, kind, name, qualified_name, file_path, start_line, kb_l0_sig
+         FROM nodes WHERE file_path = ?1",
+        [file_path],
+    )?;
+    Ok(())
+}
+
 pub fn reset_verification_baseline(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM verification_baseline_call_sites;
          DELETE FROM verification_baseline_imports;
-         DELETE FROM verification_baseline_nodes;",
+         DELETE FROM verification_baseline_nodes;
+         DELETE FROM verification_baseline_files;",
     )?;
     snapshot_verification_baseline(conn)
 }

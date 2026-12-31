@@ -138,6 +138,9 @@ pub fn verify_file(
             });
         } else {
             for dependent in dependents {
+                if !call_site_still_references(repo_root, &dependent, &old.name) {
+                    continue;
+                }
                 call_sites_checked += 1;
                 diagnostics.push(Diagnostic {
                     kind: kind.into(),
@@ -204,6 +207,9 @@ pub fn verify_file(
             &old.name
         };
         for dependent in call_sites {
+            if !call_site_still_references(repo_root, &dependent, &old.name) {
+                continue;
+            }
             call_sites_checked += 1;
             let actual = if old.name == "__init__" {
                 call_argument_count_at_site_any(repo_root, &dependent)?
@@ -272,8 +278,10 @@ pub fn verify_file(
         } else {
             &old.name
         };
-
         for dependent in call_sites {
+            if !call_site_still_references(repo_root, &dependent, &old.name) {
+                continue;
+            }
             call_sites_checked += 1;
             let dependent_file = dependent.file.clone();
             let dependent_line = dependent.line;
@@ -421,34 +429,9 @@ fn load_indexed_nodes(conn: &Connection, file: &str) -> Result<Vec<IndexedNode>>
 }
 
 fn load_indexed_imports(conn: &Connection, file: &str) -> Result<Vec<ImportRow>> {
-    let baseline_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM verification_baseline_imports",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if baseline_count > 0 {
-        let mut stmt = conn.prepare(
-            "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
-             FROM verification_baseline_imports WHERE file_path = ?1",
-        )?;
-        return Ok(stmt
-            .query_map(params![file], |row| {
-                Ok(ImportRow {
-                    module_path: row.get(0)?,
-                    symbol_name: row.get(1)?,
-                    alias: row.get(2)?,
-                    is_wildcard: row.get::<_, i64>(3)? != 0,
-                    is_reexport: row.get::<_, i64>(4)? != 0,
-                    line: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?);
-    }
     let mut stmt = conn.prepare(
         "SELECT module_path, symbol_name, alias, is_wildcard, is_reexport, line
-         FROM imports WHERE file_path = ?1",
+         FROM verification_baseline_imports WHERE file_path = ?1",
     )?;
     Ok(stmt
         .query_map(params![file], |row| {
@@ -467,6 +450,21 @@ fn load_indexed_imports(conn: &Connection, file: &str) -> Result<Vec<ImportRow>>
 struct Dependent {
     file: String,
     line: i64,
+}
+
+fn call_site_still_references(repo_root: &Path, dependent: &Dependent, symbol: &str) -> bool {
+    if symbol == "__init__" {
+        return true;
+    }
+    let path = repo_root.join(&dependent.file);
+    let Ok(source) = fs::read_to_string(path) else {
+        return true;
+    };
+    let line = dependent.line.saturating_sub(1) as usize;
+    let Some(source_line) = source.lines().nth(line) else {
+        return true;
+    };
+    source_line.contains(symbol)
 }
 
 fn load_constructor_call_sites(
@@ -1462,6 +1460,57 @@ mod tests {
         let report = verify_file(&fixture.conn, &fixture.root, "caller.py").unwrap();
         assert_eq!(report.status, "pass");
         assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn fixed_caller_does_not_trigger_stale_baseline_call_site() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+
+        fixture.edit(
+            "caller.py",
+            "from api import target\ndef run():\n    return target(1, 2)\n",
+        );
+        fixture.edit(
+            "api.py",
+            "def target(value, required):\n    return value + required\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "arity_mismatch"),
+            "fixed caller should not be reported from stale baseline call site"
+        );
+    }
+
+    #[test]
+    fn renamed_caller_does_not_trigger_stale_baseline_call_site() {
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target\ndef run():\n    return target(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+
+        fixture.edit(
+            "caller.py",
+            "from api import replacement\ndef run():\n    return replacement(1)\n",
+        );
+        fixture.edit("api.py", "def replacement(value):\n    return value\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.kind != "removed_callee"),
+            "fixed caller should not retain removed-symbol diagnostic"
+        );
     }
 
     struct Fixture {

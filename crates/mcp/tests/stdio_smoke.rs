@@ -508,3 +508,226 @@ fn test_mcp_watch_live_reindex() {
         "watcher did not auto-reindex src/app.ts -> src/barrel/math.ts::add within 2.5s. last_text={last_text}"
     );
 }
+
+#[test]
+fn test_mcp_watch_new_file_baseline_keeps_import_diagnostics() {
+    let bin = binary_path();
+    assert!(
+        bin.exists(),
+        "Binary not found at {bin:?}. Run `cargo build --bin verigraph` first."
+    );
+
+    let tmp_root = env::temp_dir().join(format!("verigraph_watch_baseline_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(tmp_root.join("src")).unwrap();
+    std::fs::write(
+        tmp_root.join("src/existing.py"),
+        "def existing():\n    return 1\n",
+    )
+    .unwrap();
+
+    let db_path = tmp_root.join("watch.db");
+    let index_status = Command::new(&bin)
+        .args([
+            "index",
+            tmp_root.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run verigraph index");
+    assert!(index_status.success(), "verigraph index failed");
+
+    let mut child = Command::new(&bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--repo",
+            tmp_root.to_str().unwrap(),
+            "--watch",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn verigraph serve --watch");
+
+    let stdin = child.stdin.as_mut().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"watch-baseline","version":"0.1"}}}"#,
+    );
+    let _ = read_msg(&mut reader);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::write(
+        tmp_root.join("src/new_file.py"),
+        "from src.existing import missing\ndef created():\n    return missing()\n",
+    )
+    .unwrap();
+
+    let mut found_broken_import = false;
+    let mut last_verify_text = String::new();
+    for attempt in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"verigraph_verify_file","arguments":{{"file_path":"src/new_file.py"}}}}}}"#,
+            attempt + 10
+        );
+        send_msg(stdin, &req);
+        let resp = read_msg(&mut reader);
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let text = parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        last_verify_text = text.to_string();
+        if text.contains("broken_import") {
+            found_broken_import = true;
+            break;
+        }
+    }
+
+    child.kill().ok();
+    std::thread::sleep(Duration::from_millis(100));
+    child.wait().ok();
+    let canonical_path = tmp_root.to_string_lossy().replace('\\', "/");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let registry = user_data_dir().join("registry.db");
+    if registry.exists()
+        && let Ok(conn) = rusqlite::Connection::open(registry)
+    {
+        let _ = conn.execute(
+            "DELETE FROM projects WHERE canonical_path = ?1",
+            rusqlite::params![canonical_path],
+        );
+    }
+
+    assert!(
+        found_broken_import,
+        "watcher-created file import was added to the verification baseline. last_text={last_verify_text}"
+    );
+}
+
+#[test]
+fn test_mcp_watch_fixed_caller_does_not_use_stale_baseline() {
+    let bin = binary_path();
+    assert!(
+        bin.exists(),
+        "Binary not found at {bin:?}. Run `cargo build --bin verigraph` first."
+    );
+
+    let tmp_root = env::temp_dir().join(format!("verigraph_watch_fixed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    std::fs::write(
+        tmp_root.join("a.py"),
+        "def target(value):\n    return value\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp_root.join("pkg")).unwrap();
+    std::fs::write(
+        tmp_root.join("pkg/caller.py"),
+        "from a import target\ndef run():\n    return target(1)\n",
+    )
+    .unwrap();
+
+    let db_path = tmp_root.join("watch.db");
+    let index_status = Command::new(&bin)
+        .args([
+            "index",
+            tmp_root.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("failed to run verigraph index");
+    assert!(index_status.success(), "verigraph index failed");
+
+    let mut child = Command::new(&bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--repo",
+            tmp_root.to_str().unwrap(),
+            "--watch",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn verigraph serve --watch");
+
+    let stdin = child.stdin.as_mut().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"watch-fixed","version":"0.1"}}}"#,
+    );
+    let _ = read_msg(&mut reader);
+    send_msg(
+        stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    std::thread::sleep(Duration::from_millis(150));
+
+    std::fs::write(
+        tmp_root.join("a.py"),
+        "def replacement(value):\n    return value\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_root.join("pkg/caller.py"),
+        "from a import replacement\ndef run():\n    return replacement(1)\n",
+    )
+    .unwrap();
+
+    let mut passed = false;
+    let mut last_verify_text = String::new();
+    for attempt in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"verigraph_verify_file","arguments":{{"file_path":"a.py"}}}}}}"#,
+            attempt + 10
+        );
+        send_msg(stdin, &req);
+        let resp = read_msg(&mut reader);
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let text = parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        last_verify_text = text.to_string();
+        if text.contains(r#""status": "pass""#) {
+            passed = true;
+            break;
+        }
+    }
+
+    child.kill().ok();
+    std::thread::sleep(Duration::from_millis(100));
+    child.wait().ok();
+    let canonical_path = tmp_root.to_string_lossy().replace('\\', "/");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let registry = user_data_dir().join("registry.db");
+    if registry.exists()
+        && let Ok(conn) = rusqlite::Connection::open(registry)
+    {
+        let _ = conn.execute(
+            "DELETE FROM projects WHERE canonical_path = ?1",
+            rusqlite::params![canonical_path],
+        );
+    }
+    assert!(
+        passed,
+        "watcher retained stale baseline caller diagnostics. last_text={last_verify_text}"
+    );
+}

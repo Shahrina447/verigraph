@@ -55,6 +55,59 @@ fn verification_baseline_unions_live_callers() {
 }
 
 #[test]
+fn new_file_is_added_to_baseline_without_basing_its_imports() {
+    let repo = temp_repo("baseline-new-file");
+    let db_path = repo.join("test.db");
+    fs::write(repo.join("a.py"), "def existing():\n    return 1\n").unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    slicer::schema::init_db(&conn).unwrap();
+    indexer::index_repository(&conn, &repo).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+    graphdb::reset_verification_baseline(&conn).unwrap();
+
+    fs::write(
+        repo.join("new_file.py"),
+        "from a import missing\ndef created():\n    return missing()\n",
+    )
+    .unwrap();
+    indexer::index_file(&conn, &repo, "new_file.py", 1).unwrap();
+    resolver::resolve_edges_with_repo(&conn, Some(&repo)).unwrap();
+    graphdb::snapshot_verification_baseline_for_file(&conn, "new_file.py").unwrap();
+
+    let report = verifier::verify_file(&conn, &repo, "new_file.py").unwrap();
+    assert_eq!(report.status, "fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "broken_import"),
+        "new-file imports must remain new rather than entering the baseline"
+    );
+
+    let baseline_node_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_nodes
+             WHERE file_path='new_file.py' AND kind != 'file'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(baseline_node_count, 1);
+
+    let baseline_import_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM verification_baseline_imports WHERE file_path='new_file.py'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(baseline_import_count, 0);
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn edit_sequences_match_full_rebuild() {
     let repo = temp_repo("edit-sequence");
     fs::write(repo.join("a.py"), "def helper(value):\n    return value\n").unwrap();

@@ -892,7 +892,7 @@ pub(crate) fn reindex_single_file(
     let changed = indexer::index_file(conn, repo_root, &rel_path, now)?;
     if changed {
         resolver::resolve_edges_with_repo(conn, Some(repo_root))?;
-        graphdb::snapshot_verification_baseline(conn)?;
+        graphdb::snapshot_verification_baseline_for_file(conn, &rel_path)?;
     }
 
     Ok(changed)
