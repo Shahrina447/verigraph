@@ -220,14 +220,24 @@ pub fn verify_file(
             let alias_name = if old.name == "__init__" {
                 None
             } else {
-                let mut stmt = conn.prepare(
-                    "SELECT alias FROM verification_baseline_imports
-                     WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
-                )?;
-                let aliases: Vec<String> = stmt
-                    .query_map(params![dependent.file.as_str(), old.name], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                aliases.first().cloned()
+                // Prefer an alias found in the *current* state of the caller
+                // file (the caller may have renamed `as t` to `as t2`).  Fall
+                // back to the baseline alias so we still find calls that used
+                // the old alias name when the caller hasn't been edited yet.
+                let current_alias =
+                    current_import_alias(repo_root, &dependent.file, &old.name)?;
+                if current_alias.is_some() {
+                    current_alias
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT alias FROM verification_baseline_imports
+                         WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
+                    )?;
+                    let aliases: Vec<String> = stmt
+                        .query_map(params![dependent.file.as_str(), old.name], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    aliases.first().cloned()
+                }
             };
             let call_symbol_for_call_sites = alias_name.as_deref().unwrap_or(call_symbol);
             let lines = if old.name == "__init__" {
@@ -332,18 +342,28 @@ pub fn verify_file(
         let alias_name = if old.name == "__init__" {
             None
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT alias FROM verification_baseline_imports
-                 WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
-            )?;
             let first_file = call_sites
                 .first()
                 .map(|site| site.file.as_str())
                 .unwrap_or("");
-            let aliases: Vec<String> = stmt
-                .query_map(params![first_file, old.name], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            aliases.first().cloned()
+            // Prefer current alias over baseline alias.
+            let current = if !first_file.is_empty() {
+                current_import_alias(repo_root, first_file, &old.name)?
+            } else {
+                None
+            };
+            if current.is_some() {
+                current
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT alias FROM verification_baseline_imports
+                     WHERE file_path = ?1 AND symbol_name = ?2 AND alias IS NOT NULL",
+                )?;
+                let aliases: Vec<String> = stmt
+                    .query_map(params![first_file, old.name], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                aliases.first().cloned()
+            }
         };
         let keyword_call_symbol = alias_name.as_deref().unwrap_or(call_symbol);
         for dependent in call_sites {
@@ -560,6 +580,29 @@ struct Dependent {
     line: i64,
 }
 
+/// Read the current alias a file uses for `symbol_name` from `from X import symbol as alias`.
+/// Returns the first alias found, or `None` if the symbol is imported without an alias
+/// or not imported at all in the current state of the file.
+fn current_import_alias(
+    repo_root: &Path,
+    file: &str,
+    symbol_name: &str,
+) -> Result<Option<String>> {
+    let path = repo_root.join(file);
+    let Ok(source) = fs::read(path) else {
+        return Ok(None);
+    };
+    let parsed = match parse_file(file, &source) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    Ok(parsed
+        .imports()
+        .iter()
+        .find(|imp| imp.symbol_name.as_deref() == Some(symbol_name) && imp.alias.is_some())
+        .and_then(|imp| imp.alias.clone()))
+}
+
 fn current_reference_lines(
     conn: &Connection,
     repo_root: &Path,
@@ -577,6 +620,15 @@ fn current_reference_lines(
         Ok(parsed) => parsed,
         Err(_) => return Ok(Vec::new()),
     };
+
+    // Collect all names that refer to `symbol` in this file:
+    //   1. The symbol name itself (bare call: `symbol(...)`)
+    //   2. Any alias the file currently imports it under: `from api import symbol as alias`
+    //   3. Any alias recorded in the baseline (catches the case where the
+    //      alias was used at the time the edge was created)
+    //
+    // IMPORTANT: we keep these separate from the *receiver* names below
+    // because they represent unambiguous bindings to the target symbol.
     let baseline_aliases: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT alias FROM verification_baseline_imports
@@ -585,30 +637,109 @@ fn current_reference_lines(
         stmt.query_map(params![file, symbol], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let mut names = vec![symbol.to_string()];
-    names.extend(baseline_aliases);
-
-    let mut current_lines = parsed
-        .refs()
+    // Also collect aliases from the *current* state of the caller file so that
+    // a renamed alias (`as t` → `as t2`) is still detected.  We combine both
+    // sets so we never miss a call regardless of which state we're comparing.
+    let current_aliases: Vec<String> = parsed
+        .imports()
         .iter()
-        .filter(|reference| {
-            reference
-                .raw_symbol
-                .rsplit(['.', ':'])
-                .next()
-                .is_some_and(|tail| names.iter().any(|name| name == tail))
-        })
-        .map(|reference| reference.line)
-        .collect::<Vec<_>>();
+        .filter(|imp| imp.symbol_name.as_deref() == Some(symbol))
+        .filter_map(|imp| imp.alias.clone())
+        .collect();
+
+    // The complete set of bare names that unambiguously refer to `symbol`.
+    let mut bare_names: Vec<String> = vec![symbol.to_string()];
+    bare_names.extend(baseline_aliases);
+    for alias in current_aliases {
+        if !bare_names.contains(&alias) {
+            bare_names.push(alias);
+        }
+    }
+
+    // Build a set of module-import names: `import api` or `from . import api`
+    // where `api` is the module that contains `symbol`.  A call `api.get(1)`
+    // should be counted; `d.get("a")` must not.
+    //
+    // We approximate "the module that contains symbol" as any module whose
+    // resolved_node_id maps to a node in the file that defines `symbol`.
+    // Since we are called with the file_path of the defining file already
+    // (via `load_dependents`), we can check what module names point into it.
+    let defining_file: Option<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT n.file_path FROM nodes n
+             WHERE n.name = ?1
+               AND n.kind IN ('func', 'class', 'interface', 'type')
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![symbol], |r| r.get(0)).optional()?
+    };
+    // Module-object names: `import X` or `import X as Y` where X resolves to
+    // the defining file.  We check both baseline and current imports.
+    let module_receiver_names: Vec<String> = {
+        let mut names = Vec::new();
+        for imp in parsed.imports() {
+            // Only `import X` or `import X as Y` (not `from X import Y`)
+            if imp.symbol_name.is_some() {
+                continue;
+            }
+            // Check whether the module path corresponds to the defining file.
+            let module_matches = defining_file.as_deref().is_some_and(|def_file| {
+                let stem = imp.module_path.trim_start_matches('.').replace('.', "/");
+                def_file.starts_with(&stem)
+                    || def_file == format!("{stem}.py")
+                    || def_file == format!("{stem}/__init__.py")
+            });
+            if module_matches {
+                let receiver = imp
+                    .alias
+                    .as_deref()
+                    .unwrap_or(
+                        imp.module_path
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&imp.module_path),
+                    )
+                    .to_string();
+                if !names.contains(&receiver) {
+                    names.push(receiver);
+                }
+            }
+        }
+        names
+    };
+
+    let mut current_lines: Vec<i64> = Vec::new();
+
+    for reference in parsed.refs() {
+        let raw = &reference.raw_symbol;
+
+        // Case 1: bare call — `symbol(...)` or `alias(...)`
+        if bare_names.iter().any(|name| *name == raw.as_str()) {
+            current_lines.push(reference.line);
+            continue;
+        }
+
+        // Case 2: module-qualified call — `api.symbol(...)` — only when `api`
+        // (or its alias) is a genuine module-import binding to the defining file.
+        if let Some((receiver, tail)) = raw.split_once('.') {
+            let tail_base = tail.split('.').next().unwrap_or(tail);
+            if tail_base == symbol && module_receiver_names.iter().any(|m| m == receiver) {
+                current_lines.push(reference.line);
+            }
+        }
+    }
+
+    // Import lines — e.g. the import line itself is a reference when the import
+    // is broken (re-imports of removed symbols).
     current_lines.extend(
         parsed
             .imports()
             .iter()
             .filter(|import| {
                 import.symbol_name.as_deref() == Some(symbol)
-                    || names
+                    || bare_names
                         .iter()
-                        .any(|name| import.alias.as_deref() == Some(name))
+                        .any(|name| import.alias.as_deref() == Some(name.as_str()))
             })
             .map(|import| import.line),
     );
@@ -1798,6 +1929,123 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // Bug-fix tests: call-site name matching
+    // -----------------------------------------------------------------
+
+    /// get() gains a required parameter.  The real caller fixed its call.
+    /// A dict method call `d.get("a")` must NOT be counted as a broken caller
+    /// because `d` is not imported from `api`.
+    #[test]
+    fn dict_method_get_is_not_mistaken_for_module_function_get() {
+        // api.py: get() gains a new required param
+        // caller.py: the real call target(1) was already fixed; the file now
+        // only calls d.get("a") where d is a plain dict — no import of `get`.
+        let fixture = Fixture::new_named(
+            "get",
+            "def get(key):\n    return key\n",
+            // caller imports `get` but uses it as `get(key)` — that call has been
+            // removed; only d.get("a") remains, which must not match.
+            "import api\ndef run(d):\n    return d.get(\"a\")\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        // api.py: get now needs two parameters
+        fixture.edit("api.py", "def get(key, default):\n    return key\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report.diagnostics.iter().all(|d| d.file != "caller.py"),
+            "d.get() must not be reported as a broken call to api.get; \
+             got diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    /// get() is removed from api.py.  The caller's direct call was also
+    /// removed (the caller file is clean).  A leftover `d.get("a", 0)` must
+    /// not generate a false removed-callee diagnostic.
+    #[test]
+    fn removed_symbol_not_falsely_reported_when_only_dict_method_call_remains() {
+        let fixture = Fixture::new_named(
+            "get",
+            "def get(key):\n    return key\n",
+            // The baseline had `get(key)` called on line 2 (via edge); the file
+            // now no longer has that call — only `d.get("a", 0)` remains.
+            "import api\ndef run(d):\n    return d.get(\"a\", 0)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        // api.py: get is gone entirely
+        fixture.edit("api.py", "def other():\n    pass\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report.diagnostics.iter().all(|d| d.file != "caller.py"),
+            "d.get() with no direct import of get must not be a broken caller; \
+             got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    /// The caller previously imported `target as t`.  After an edit the caller
+    /// now imports `target as t2`.  api.py changes target's signature.
+    /// The diagnostic must still fire because `t2.target(...)` is a call that
+    /// is now arity-incompatible.
+    #[test]
+    fn renamed_alias_still_catches_arity_mismatch() {
+        // Baseline: caller uses `from api import target as t` and calls `t(1)`
+        let fixture = Fixture::new(
+            "def target(value):\n    return value\n",
+            "from api import target as t\ndef run():\n    return t(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        // Caller renamed the alias to `t2` — the call is now `t2(1)`
+        fixture.edit(
+            "caller.py",
+            "from api import target as t2\ndef run():\n    return t2(1)\n",
+        );
+        // api.py: target gains a required second parameter
+        fixture.edit(
+            "api.py",
+            "def target(value, required):\n    return value + required\n",
+        );
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch" && d.file == "caller.py"),
+            "renamed alias t2 must still be found as a broken caller; \
+             got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    /// `import api; api.get(1)` — the module-qualified call must be detected
+    /// when get() gains a required parameter.
+    #[test]
+    fn module_qualified_call_reports_arity_mismatch() {
+        let fixture = Fixture::new_named(
+            "get",
+            "def get(key):\n    return key\n",
+            // caller uses the module name as receiver: `api.get(1)`
+            "import api\ndef run():\n    return api.get(1)\n",
+        );
+        graphdb::reset_verification_baseline(&fixture.conn).unwrap();
+        // api.py: get now needs two parameters
+        fixture.edit("api.py", "def get(key, default):\n    return key\n");
+
+        let report = verify_file(&fixture.conn, &fixture.root, "api.py").unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "arity_mismatch" && d.file == "caller.py"),
+            "api.get(1) must be found as broken; got: {:?}",
+            report.diagnostics
+        );
+    }
+
     struct Fixture {
         root: std::path::PathBuf,
         conn: Connection,
@@ -1805,6 +2053,12 @@ mod tests {
 
     impl Fixture {
         fn new(api: &str, caller: &str) -> Self {
+            Self::new_named("target", api, caller)
+        }
+
+        /// Like `new`, but lets the caller name the target symbol so fixtures
+        /// whose function is not called `target` can still be set up.
+        fn new_named(symbol: &str, api: &str, caller: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
                 "verigraph-verifier-{}-{}",
@@ -1825,7 +2079,7 @@ mod tests {
             let target_id = api_parsed
                 .nodes()
                 .iter()
-                .find(|node| node.name == "target" || node.name == "present")
+                .find(|node| node.name == symbol || node.name == "present")
                 .unwrap()
                 .id
                 .clone();
@@ -1836,16 +2090,17 @@ mod tests {
                 .unwrap()
                 .id
                 .clone();
+            let call_expr = format!("{symbol}(1)");
             conn.execute(
                 "INSERT INTO edges (src_id, dst_id, kind, call_line, call_expr, confidence, source_tier)
-                 VALUES (?1, ?2, 'calls', 3, 'target(1)', 1.0, 'test')",
-                params![caller_id, target_id],
+                 VALUES (?1, ?2, 'calls', 3, ?3, 1.0, 'test')",
+                params![caller_id, target_id, call_expr],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO edge_call_sites (src_id, dst_id, kind, call_line, call_expr)
-                 VALUES (?1, ?2, 'calls', 3, 'target(1)')",
-                params![caller_id, target_id],
+                 VALUES (?1, ?2, 'calls', 3, ?3)",
+                params![caller_id, target_id, call_expr],
             )
             .unwrap();
             conn.execute(
